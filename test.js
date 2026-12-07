@@ -155,6 +155,112 @@ if (pill && statusPara) {
   ok(readme.includes('Live: ' + LIVE), 'README names the live URL');
 }
 
+// --- coverage burn 2026-12-07: edge cases of the paths every trip goes through -------
+// known(): a confirmed product bug, reported not fixed. Prints KNOWN BUG while it stands (suite stays green);
+// once the bug is fixed it counts as a normal pass, so flip it to ok() then.
+let knownBugs = 0;
+function known(cond, name) { if (cond) passed++; else { knownBugs++; console.warn('KNOWN BUG ' + name); } }
+{ // fare: exact formula, so a silent constant change shows up
+  const f = P.fareEstimate(5000, 600);            // 2.75 + 2.5 + 0.81*5 + 0.3*10 = 12.30
+  ok(f.low === 11 && f.high === 17, 'fare 5 km / 10 min = CAD 11–17 (got ' + f.low + '–' + f.high + ')');
+  ok(P.fareEstimate(0, 0).low === P.FARE.minimum && P.fareEstimate(0, 0).high === Math.ceil(P.FARE.minimum * P.FARE.high), 'zero trip = minimum fare range');
+  ok(P.fareEstimate(-1, 60) === null && P.fareEstimate(1000, -1) === null && P.fareEstimate(undefined, 60) === null, 'negative/missing input gives no estimate');
+  ok(P.fareEstimate(5000, 1200).high > P.fareEstimate(5000, 600).high, 'slower trip costs more');
+}
+{ // formatting edges
+  ok(P.fmtDuration(0) === '1 min', 'duration never shows 0 min');
+  ok(P.fmtDuration(3600) === '1 h' && P.fmtDuration(59.5 * 60) === '1 h', 'duration rounds up into whole hours');
+  ok(P.fmtDuration(3660, true) === '1 小時 1 分' && P.fmtDuration(7200, true) === '2 小時', 'duration format zh hours');
+  ok(P.fmtDistance(0) === '0 m' && P.fmtDistance(994) === '990 m' && P.fmtDistance(1000) === '1.0 km', 'distance metres/km boundary');
+  known(P.fmtDistance(995) !== '1000 m', 'fmtDistance(995..999) shows "1000 m" instead of "1.0 km" (got ' + P.fmtDistance(995) + ')');
+  known(P.fmtDistance(9960) === P.fmtDistance(10000), 'fmtDistance(9950..9999) shows "10.0 km" but 10000 shows "10 km" (got ' + P.fmtDistance(9960) + ')');
+}
+{ // places + URL state edges
+  ok(P.validPlace(P.place(90, 180)) && P.validPlace(P.place(-90, -180)), 'poles and antimeridian are valid');
+  ok(!P.validPlace(null) && !P.validPlace({ lat: NaN, lon: 1 }) && !P.validPlace({ lat: 1, lon: 180.1 }) && !P.validPlace({}), 'invalid places refused');
+  const p = P.place('51.0447312', '-114.0631299', 'x'.repeat(300));
+  ok(p.lat === 51.04473 && p.lon === -114.06313 && p.name.length === 120, 'place rounds to 5 dp and caps name at 120');
+  ok(P.place(1, 2).name === '', 'place without a name gets an empty name');
+  const s = P.stateFromQuery('?from=%2051.1%20,%20-114.2%20&fn=' + 'n'.repeat(200));
+  ok(s.from && s.from.lat === 51.1 && s.from.lon === -114.2 && s.from.name.length === 120, 'query: spaces around lat,lon tolerated, fn capped');
+  ok(P.stateFromQuery('fn=orphan').from === null, 'query: a label without coordinates is ignored');
+  ok(P.stateFromQuery('?from=51,-114,7').from === null && P.stateFromQuery('?from=1e2,3').from === null, 'query: malformed coordinates dropped');
+  ok(P.stateFromQuery('').mode === 'drive' && P.stateFromQuery(null).lang === 'en', 'query: empty/null gives defaults');
+  ok(P.stateToQuery({ from: { lat: 999, lon: 0, name: 'bad' }, to: null, mode: 'drive', lang: 'en' }) === '', 'state → query never writes an invalid place');
+  const tricky = { from: P.place(51, -114, 'A&B=?#'), to: null, mode: 'walk', lang: 'en' };
+  ok(JSON.stringify(P.stateFromQuery(P.stateToQuery(tricky))) === JSON.stringify(tricky), 'names with & = ? # survive the URL round trip');
+}
+{ // Nominatim / OSRM parser edges
+  ok(P.searchUrl('x', 'en', { lat: 999, lon: 0 }).includes('viewbox=-114.32%2C51.21'), 'search near an invalid place falls back to the Calgary box');
+  ok(/accept-language=en(&|$)/.test(P.searchUrl('x', 'fr')), 'unknown language searches in English');
+  const r = P.parseSearch([{ lat: '1', lon: '2', display_name: 'Main St, Town, Country' }, null, { lat: '95', lon: '0', name: 'off map' }].filter(Boolean));
+  ok(r.length === 1 && r[0].name === 'Main St' && r[0].detail === 'Main St, Town, Country', 'search parser: name falls back to first part of display_name; off-map dropped');
+  ok(P.parseSearch(null).length === 0 && P.parseSearch('oops').length === 0, 'search parser survives null/string bodies');
+  ok(P.parseRoute(null) === null && P.parseRoute({ code: 'Ok' }) === null, 'route parser survives empty bodies');
+  ok(P.parseRoute({ code: 'Ok', routes: [{ distance: -1, duration: 5 }] }) === null, 'negative distance → no route');
+  const ng = P.parseRoute({ code: 'Ok', routes: [{ distance: 10, duration: 5 }] });
+  ok(ng && Array.isArray(ng.line) && ng.line.length === 0, 'route without geometry gives an empty line, not a crash');
+  let t = 0; const g = P.makeThrottle(1000, () => t);
+  ok([g(), g(), g()].join() === '0,1000,2000', 'throttle queues a burst one second apart');
+}
+{ // rideshare + saved-place edges
+  const l = P.rideshareLinks(P.place(51, -114, ''), P.place(51.1, -114.1, 'A&B'));
+  ok(!l.uber.includes('pickup%5Bnickname%5D') && l.uber.includes('dropoff%5Bnickname%5D=A%26B'), 'Uber link: empty name omitted, special chars encoded');
+  ok(!/nickname|name/.test(l.lyft), 'Lyft link carries coordinates only');
+  const a = P.place(1, 1, 'a'), b = P.place(2, 2, 'b');
+  const rec = P.addRecent([null, { from: a }, { from: a, to: b }], b, a);
+  ok(rec.length === 2 && rec[0].from === b && rec[1].to === b, 'recent trips: corrupt stored entries dropped; reverse trip is a different trip');
+  ok(P.addRecent(undefined, a, b).length === 1, 'recent trips: works with nothing stored');
+  let fav = [];
+  for (let i = 0; i < 15; i++) fav = P.addFavourite(fav, P.place(i, i, 'p' + i));
+  ok(fav.length === 12 && fav[0].name === 'p14', 'favourites: newest first, capped at 12');
+  fav = P.addFavourite(fav, P.place(5, 5, 'renamed'));
+  ok(fav.length === 12 && fav[0].name === 'renamed' && fav.filter(x => x.lat === 5).length === 1, 'favourites: re-saved place moves to top with new name');
+  ok(P.addFavourite([null, a], b).length === 2, 'favourites: corrupt stored entries dropped');
+}
+{ // app.js helpers that guard HTML and storage (extracted, run in isolation)
+  const vm = require('vm');
+  const grab = name => (new RegExp('function ' + name + '\\([^)]*\\) \\{.*\\}$', 'm').exec(appJs) || [])[0];
+  const store = {};
+  const ctx = vm.createContext({ localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { if (k === 'full') throw new Error('quota'); store[k] = v; } } });
+  vm.runInContext([grab('esc'), grab('lsGet'), grab('lsSet')].join('\n'), ctx);
+  ok(ctx.esc('<img src=x onerror="a">&\'') === '&lt;img src=x onerror=&quot;a&quot;&gt;&amp;&#39;', 'esc() escapes every HTML-significant character');
+  ok(ctx.esc(42) === '42', 'esc() accepts non-strings');
+  store.bad = '{not json'; store.nul = 'null';
+  ok(ctx.lsGet('bad', 'd') === 'd' && ctx.lsGet('nul', 'd') === 'd' && ctx.lsGet('missing', 'd') === 'd', 'lsGet() falls back on corrupt/null/missing storage');
+  ctx.lsSet('k', [1]); ok(JSON.stringify(ctx.lsGet('k', 0)) === '[1]', 'lsSet/lsGet round trip');
+  let threw = false; try { ctx.lsSet('full', 1); } catch (e) { threw = true; }
+  ok(!threw, 'lsSet() swallows a full/blocked storage');
+}
+let swTest = Promise.resolve();
+{ // service worker behaviour (run sw.js against fakes)
+  const vm = require('vm');
+  const handlers = {}, cache = new Map(), put = [];
+  const caches = {
+    open: async () => ({ addAll: async l => l.forEach(u => cache.set(u, 'shell:' + u)), put: (r, res) => put.push(r.url) }),
+    match: async (r) => cache.get(typeof r === 'string' ? r : new URL(r.url).pathname) || null,
+    keys: async () => ['openride-shell-v0', 'openride-shell-v1'], delete: async k => { put.push('deleted:' + k); }
+  };
+  let online = true;
+  const fakeFetch = async req => { if (!online) throw new Error('offline'); return { ok: true, url: req.url, clone() { return this; } }; };
+  const self = { location: { origin: 'https://openride.dawnstudio.app' }, addEventListener: (n, f) => { handlers[n] = f; }, skipWaiting: async () => {}, clients: { claim: async () => {} } };
+  vm.runInContext(read('sw.js').toString('utf8'), vm.createContext({ self, caches, fetch: fakeFetch, URL }));
+  const fire = (url, method) => { let p = null; handlers.fetch({ request: { url, method: method || 'GET' }, respondWith: x => { p = x; } }); return p; };
+  swTest = (async () => {
+    let w = null; handlers.install({ waitUntil: x => { w = x; } }); await w;
+    ok(cache.has('/app.js') && cache.has('/'), 'sw install caches the app shell');
+    handlers.activate({ waitUntil: x => { w = x; } }); await w;
+    ok(put.includes('deleted:openride-shell-v0') && !put.includes('deleted:openride-shell-v1'), 'sw activate deletes only old shell caches');
+    ok(fire('https://nominatim.openstreetmap.org/search?q=x') === null && fire('https://routing.openstreetmap.de/routed-car/x') === null && fire('https://tile.openstreetmap.org/1/1/1.png') === null, 'sw: places, routes and tiles never answered from cache');
+    ok(fire('https://openride.dawnstudio.app/app.js', 'POST') === null, 'sw ignores non-GET');
+    const res = await fire('https://openride.dawnstudio.app/app.js');
+    ok(res && res.url.endsWith('/app.js') && put.includes('https://openride.dawnstudio.app/app.js'), 'sw shell: network first, refreshes cache');
+    online = false;
+    ok(await fire('https://openride.dawnstudio.app/app.js') === 'shell:/app.js', 'sw shell: served from cache when offline');
+    ok(await fire('https://openride.dawnstudio.app/?from=51,-114') === 'shell:/', 'sw: offline deep link falls back to the shell');
+  })().catch(e => ok(false, 'sw harness: ' + e.message));
+}
+
 // --- deployed == in GitHub ----------------------------------------------------
 const LIVE_FILES = ['index.html', 'og.png', 'favicon.svg', 'app.js', 'planner.js', 'sw.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png'];
@@ -189,7 +295,8 @@ async function live() {
 }
 
 (async () => {
+  await swTest;
   if (process.argv.includes('--live')) await live();
-  console.log((failed ? 'FAILED' : 'ok') + ' — ' + passed + ' passed, ' + failed + ' failed');
+  console.log((failed ? 'FAILED' : 'ok') + ' — ' + passed + ' passed, ' + failed + ' failed' + (knownBugs ? ', ' + knownBugs + ' known bugs' : ''));
   process.exit(failed ? 1 : 0);
 })();
