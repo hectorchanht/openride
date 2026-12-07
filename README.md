@@ -41,7 +41,11 @@ No API keys, no per-call cost, no account.
 When work lands, update the status pill, the STATUS paragraph and the Status line above in the same commit.
 
 ## Deploy
-Cloudflare Pages, git-connected to this repo: **push to `main` = deploy** to https://openride.dawnstudio.app/
-(no build step; the repo root is served as-is). Other branches get Pages preview deployments, not production.
-Order: `node test.js` green → push `main` → wait for Pages → `node test.js --live` green. If `--live` fails, the deploy
-is not done. When a service-worker shell file changes, bump `VERSION` in `sw.js`.
+Cloudflare Pages serves https://openride.dawnstudio.app/ (no build step; the repo root is served as-is).
+**As of 2026-12-06 the Pages project is NOT git-connected**: pushes to `main` get no "Cloudflare Pages" check
+(sibling repos such as openrent / openhealth do), and the live site stayed on `0a9a2ac` after `2e40484` was pushed.
+Until it is connected, a deploy needs Hector's Cloudflare account: either connect this repo in the Pages dashboard
+(production branch `main`, no build command, output dir `/`), or run `npx wrangler pages deploy . --project-name <project>`
+with that account's token. Once connected: push to `main` = deploy; other branches get preview deployments.
+Order either way: `node test.js` green → deploy → `node test.js --live` green. If `--live` fails, the deploy is not done.
+When a service-worker shell file changes, bump `VERSION` in `sw.js`.
