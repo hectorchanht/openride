@@ -38,7 +38,108 @@ bi.forEach(m => {
   ok(m[3] !== undefined && m[3].trim() !== '', 'zh text present for: ' + m[2].slice(0, 40));
   ok(unesc(m[4]) === unesc(m[2]), 'visible default text equals data-en for: ' + m[2].slice(0, 40));
 });
-ok(/id="langBtn"/.test(html) && /dataset\.zh/.test(html), 'language toggle wired');
+const appJs = read('app.js').toString('utf8');
+ok(/id="langBtn"/.test(html) && /dataset\.zh/.test(appJs), 'language toggle wired');
+
+
+// --- planner core (planner.js) -------------------------------------------------
+const P = require('./planner.js');
+{
+  const f = P.fareEstimate(5000, 600);            // 5 km, 10 min
+  ok(f && f.currency === 'CAD' && f.low < f.high, 'fare estimate is a CAD range');
+  ok(f.low >= P.FARE.minimum, 'fare low never under the minimum fare');
+  const short = P.fareEstimate(100, 30);
+  ok(short.low === P.FARE.minimum, 'very short trip floors at minimum fare');
+  ok(P.fareEstimate(20000, 1500).high > f.high, 'longer trip costs more');
+  ok(P.fareEstimate(NaN, 60) === null, 'bad input gives no estimate (never a made-up number)');
+  ok(P.fmtDuration(59 * 60) === '59 min' && P.fmtDuration(125 * 60) === '2 h 5 min', 'duration format EN');
+  ok(P.fmtDuration(30 * 60, true) === '30 分鐘', 'duration format zh');
+  ok(P.fmtDistance(840) === '840 m' && P.fmtDistance(5300) === '5.3 km' && P.fmtDistance(25400) === '25 km', 'distance format');
+}
+{ // URL = state, round trip
+  const st = { from: P.place(51.04473, -114.06312, 'Calgary Tower'), to: P.place(51.0784, -114.1356, 'U of C'), mode: 'bike', lang: 'zh' };
+  const q = P.stateToQuery(st);
+  ok(/lang=zh/.test(q) && /mode=bike/.test(q), 'state → query carries lang and mode: ' + q);
+  const back = P.stateFromQuery(q);
+  ok(JSON.stringify(back) === JSON.stringify(st), 'query → state round-trips');
+  ok(P.stateToQuery({ from: null, to: null, mode: 'drive', lang: 'en' }) === '', 'default state has a clean URL');
+  const bad = P.stateFromQuery('?from=999,1&to=abc&mode=teleport&lang=fr');
+  ok(bad.from === null && bad.to === null && bad.mode === 'drive' && bad.lang === 'en', 'invalid query values are dropped, not trusted');
+}
+{ // Nominatim + OSRM seams (parsers and URLs)
+  const u = P.searchUrl('calgary tower', 'zh');
+  ok(u.startsWith('https://nominatim.openstreetmap.org/search?') && /format=jsonv2/.test(u) && /accept-language=zh/.test(u), 'search URL: Nominatim jsonv2, language passed');
+  ok(/bounded=1/.test(P.searchUrl('x', 'en')) && /viewbox=-114.32%2C51.21/.test(P.searchUrl('x', 'en')), 'search is local first: bounded to Calgary by default');
+  ok(/bounded=1/.test(P.searchUrl('x', 'en', P.place(35, 139))) && /viewbox=138.55%2C35.45%2C139.45%2C34.55/.test(P.searchUrl('x', 'en', P.place(35, 139))), 'search near a chosen place is bounded around it');
+  ok(/bounded=0/.test(P.searchUrl('x', 'en', null)), 'worldwide fallback is unbounded');
+  ok(/ask\(other \|\| undefined\)[\s\S]*res\.length \? res : ask\(null\)/.test(appJs), 'app falls back to worldwide search only when local finds nothing');
+  const res = P.parseSearch([{ lat: '51.04', lon: '-114.06', name: 'Calgary Tower', display_name: 'Calgary Tower, 101 9 Ave SW, Calgary' }, { lat: 'x', lon: '1' }]);
+  ok(res.length === 1 && res[0].name === 'Calgary Tower' && res[0].lat === 51.04, 'search parser keeps valid places only');
+  ok(P.parseSearch({ error: 'x' }).length === 0, 'search parser survives an error body');
+  const a = P.place(51, -114, 'a'), b = P.place(51.1, -114.1, 'b');
+  ok(P.routeUrl('walk', a, b) === 'https://routing.openstreetmap.de/routed-foot/route/v1/driving/-114,51;-114.1,51.1?overview=full&geometries=geojson&alternatives=false&steps=false', 'route URL: lon,lat order, foot profile');
+  ok(/routed-car/.test(P.routeUrl('drive', a, b)) && /routed-bike/.test(P.routeUrl('bike', a, b)), 'route URL: car and bike profiles');
+  let threw = false; try { P.routeUrl('fly', a, b); } catch (e) { threw = true; }
+  ok(threw, 'unknown mode is refused');
+  const r = P.parseRoute({ code: 'Ok', routes: [{ distance: 1200, duration: 300, geometry: { coordinates: [[-114, 51], [-114.1, 51.1]] } }] });
+  ok(r && r.distance === 1200 && r.line[0][0] === 51 && r.line[0][1] === -114, 'route parser flips GeoJSON lon,lat to lat,lon');
+  ok(P.parseRoute({ code: 'NoRoute', routes: [] }) === null, 'NoRoute → null (shown as "No route", never as 0 min)');
+  const thr = (() => { let t = 0; const g = P.makeThrottle(1000, () => t); const w1 = g(); const w2 = g(); t = 5000; const w3 = g(); return [w1, w2, w3]; })();
+  ok(thr[0] === 0 && thr[1] === 1000 && thr[2] === 0, 'Nominatim throttle: ≤1 request/second');
+}
+{ // rideshare one tap out + saved places
+  const l = P.rideshareLinks(P.place(51, -114, 'A'), P.place(51.1, -114.1, 'B'));
+  ok(l.uber.startsWith('https://m.uber.com/ul/?action=setPickup') && l.uber.includes('dropoff%5Blatitude%5D=51.1'), 'Uber deep link carries pickup and dropoff');
+  ok(l.lyft.startsWith('https://ride.lyft.com/ridetype?id=lyft') && l.lyft.includes('destination%5Blongitude%5D=-114.1'), 'Lyft deep link carries destination');
+  let rec = [];
+  for (let i = 0; i < 12; i++) rec = P.addRecent(rec, P.place(51, -114 + i / 100, 'f' + i), b0());
+  function b0() { return P.place(51.2, -114.2, 'B'); }
+  ok(rec.length === P.RECENT_MAX && rec[0].from.name === 'f11', 'recent trips: newest first, capped');
+  rec = P.addRecent(rec, rec[3].from, rec[3].to);
+  ok(rec.length === P.RECENT_MAX && rec[0].from.name === 'f8', 'recent trips: re-planned trip moves to top, no duplicate');
+  const fav = P.addFavourite(P.addFavourite([], P.place(1, 1, 'x')), P.place(1, 1, 'x'));
+  ok(fav.length === 1, 'favourites: no duplicates');
+}
+
+// --- installable app (PWA) -------------------------------------------------------
+const man = JSON.parse(read('manifest.webmanifest').toString('utf8'));
+ok(man.name === 'OpenRide' && man.short_name === 'OpenRide', 'manifest name is OpenRide (CamelCase display rule)');
+ok(man.display === 'standalone' && man.start_url && man.scope === '/', 'manifest: standalone, start_url, scope');
+const pngSize = f => { const b = read(f); return b.slice(1, 4).toString() === 'PNG' ? [b.readUInt32BE(16), b.readUInt32BE(20)] : null; };
+man.icons.filter(i => i.type === 'image/png').forEach(i => {
+  const sz = pngSize(i.src.slice(1));
+  ok(sz && sz.join('x') === i.sizes, 'manifest icon ' + i.src + ' is a real ' + i.sizes + ' PNG (got ' + (sz && sz.join('x')) + ')');
+});
+ok(man.icons.some(i => i.purpose === 'maskable') && man.icons.some(i => i.sizes === '512x512') && man.icons.some(i => i.sizes === '192x192'), 'manifest has 192, 512 and maskable icons');
+ok(html.includes('rel="manifest" href="/manifest.webmanifest"') && html.includes('rel="apple-touch-icon" href="/icons/apple-touch-icon.png"'), 'page links manifest + apple touch icon');
+ok(pngSize('icons/apple-touch-icon.png').join('x') === '180x180', 'apple-touch-icon is 180x180');
+const sw = read('sw.js').toString('utf8');
+const shell = JSON.parse((/var SHELL = (\[[^\]]*\])/.exec(sw) || [])[1].replace(/'/g, '"'));
+shell.forEach(u => ok(u === '/' || fs.existsSync(path.join(__dirname, u)), 'service-worker shell file exists: ' + u));
+ok(/serviceWorker\.register\('\/sw\.js'\)/.test(appJs), 'app registers the service worker');
+ok(!/nominatim|routing\.openstreetmap|tile\.openstreetmap|posthog/.test(sw), 'service worker never caches live data (places, routes, tiles, analytics)');
+
+// --- page wiring ----------------------------------------------------------------
+['fromQ', 'toQ', 'locBtn', 'swapBtn', 'planForm', 'planBtn', 'planMsg', 'out', 'modes', 'fare', 'saveRow', 'saveHome', 'saveWork', 'saveFav', 'saved', 'recent', 'map', 'fromResults', 'toResults', 'optOut']
+  .forEach(id => ok(html.includes('id="' + id + '"'), 'planner element present: #' + id));
+[...appJs.matchAll(/\$\('([A-Za-z]+)'\)/g)].forEach(m => ok(html.includes('id="' + m[1] + '"'), 'app.js $(' + m[1] + ') exists in page'));
+const order = ['leaflet.js', 'DA.init', '/planner.js', '/app.js'].map(k => html.indexOf(k));
+ok(order.every((v, i) => v > 0 && (i === 0 || v > order[i - 1])), 'scripts load in order: leaflet → analytics → planner → app');
+ok(/leaflet@1\.9\.4\/dist\/leaflet\.js" integrity="sha256-/.test(html) && /leaflet\.css" integrity="sha256-/.test(html), 'Leaflet pinned with SRI');
+[...html.matchAll(/data-en-ph="[^"]*"(?:\s+data-zh-ph="([^"]*)")?/g)].forEach(m => ok(!!m[1], 'placeholder has zh'));
+[...html.matchAll(/data-en-aria="[^"]*"(?:\s+data-zh-aria="([^"]*)")?/g)].forEach(m => ok(!!m[1], 'aria label has zh'));
+ok(/history\.replaceState/.test(appJs) && /stateToQuery/.test(appJs), 'URL = state: app writes state (incl. lang) to the URL');
+
+const css = (/<style>([\s\S]*?)<\/style>/.exec(html) || [])[1] || '';
+ok(!/(^|[},])\s*svg\s*\{/.test(css), 'no global svg{} rule (it squashed the Leaflet route overlay to 22px, 2026-12-06)');
+ok(/\[hidden\]\{display:none!important\}/.test(css), '[hidden] always hides, even on display:flex/grid blocks');
+
+// --- Dawn Analytics (shared fleet module) -------------------------------------
+ok(html.includes("var PH_KEY = 'phc_") && html.includes("$lib: 'dawn-analytics'") && html.includes("$lib_version: '1.1.0'"), 'Dawn Analytics fleet module inlined (v1.1.0)');
+ok(/DA\.init\(\{ game: 'openride', type: 'app'/.test(html), 'analytics tagged game=openride type=app');
+ok(/DA\.setOptOut/.test(html), 'analytics opt-out wired in the footer');
+[...appJs.matchAll(/track\('([a-z_]+)', (\{[^}]*\})/g)].forEach(m =>
+  ok(!/\b(lat|lon|name|from|to|detail|q)\s*:/.test(m[2]), 'analytics event ' + m[1] + ' sends no place or coordinates'));
 
 // --- status never drifts: pill, STATUS section and README agree ----------------
 const pill = /<span class="status" data-en="([^"]*)"/.exec(html);
@@ -55,15 +156,35 @@ if (pill && statusPara) {
 }
 
 // --- deployed == in GitHub ----------------------------------------------------
+const LIVE_FILES = ['index.html', 'og.png', 'favicon.svg', 'app.js', 'planner.js', 'sw.js', 'manifest.webmanifest',
+  'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png'];
 async function live() {
   const md5 = b => crypto.createHash('md5').update(b).digest('hex');
-  for (const [f, url] of [['index.html', LIVE], ['og.png', LIVE + 'og.png'], ['favicon.svg', LIVE + 'favicon.svg']]) {
+  for (const f of LIVE_FILES) {
+    const url = f === 'index.html' ? LIVE : LIVE + f;
     try {
       const r = await fetch(url, { cache: 'no-store' });
       const body = Buffer.from(await r.arrayBuffer());
       ok(r.status === 200, 'live ' + url + ' is 200 (got ' + r.status + ')');
       ok(md5(body) === md5(read(f)), 'live ' + url + ' matches repo ' + f + ' (live ' + md5(body) + ', repo ' + md5(read(f)) + ')');
     } catch (e) { ok(false, 'live ' + url + ' reachable: ' + e.message); }
+  }
+  // The free data the planner stands on must answer (no keys, CORS open to the page).
+  const UA = { 'User-Agent': 'OpenRide-seam-test/1 (+' + LIVE + ')', Origin: LIVE.slice(0, -1) };
+  try {
+    const r = await fetch(P.searchUrl('Calgary Tower', 'en'), { headers: UA });
+    const places = P.parseSearch(await r.json());
+    ok(r.ok && places.length > 0 && Math.abs(places[0].lat - 51.044) < 0.05, 'live Nominatim finds Calgary Tower (' + places.length + ' results)');
+    ok(r.headers.get('access-control-allow-origin') === '*', 'live Nominatim allows browser CORS');
+  } catch (e) { ok(false, 'live Nominatim reachable: ' + e.message); }
+  const a = P.place(51.04473, -114.06312, 'Calgary Tower'), b = P.place(51.07839, -114.1356, 'University of Calgary');
+  for (const m of P.MODES) {
+    try {
+      const r = await fetch(P.routeUrl(m, a, b), { headers: UA });
+      const route = P.parseRoute(await r.json());
+      ok(r.ok && route && route.distance > 3000 && route.duration > 300 && route.line.length > 10, 'live OSRM ' + m + ' route ' + (route ? Math.round(route.distance) + ' m / ' + Math.round(route.duration) + ' s' : 'none'));
+      ok(r.headers.get('access-control-allow-origin') === '*', 'live OSRM ' + m + ' allows browser CORS');
+    } catch (e) { ok(false, 'live OSRM ' + m + ' reachable: ' + e.message); }
   }
 }
 
