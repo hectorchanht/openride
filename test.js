@@ -294,8 +294,12 @@ async function live() {
   }
 }
 
+// app.js behaviour against a fake DOM (coverage burn 2026-12-09) — see test-app.js
+const appTest = require('./test-app.js')(ok, known).catch(e => ok(false, 'app harness: ' + e.stack));
+
 (async () => {
   await swTest;
+  await appTest;
   if (process.argv.includes('--live')) await live();
   console.log((failed ? 'FAILED' : 'ok') + ' — ' + passed + ' passed, ' + failed + ' failed' + (knownBugs ? ', ' + knownBugs + ' known bugs' : ''));
   process.exit(failed ? 1 : 0);
