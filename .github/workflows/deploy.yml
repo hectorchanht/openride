@@ -1,0 +1,45 @@
+# Push to deploy: deployed == in GitHub.
+# Order: node test.js green -> wrangler pages deploy -> node test.js --live green. If --live fails, the run is red.
+# main = production (https://openride.dawnstudio.app/); any other branch = a Pages preview deployment, never production.
+# Needs repo secrets CLOUDFLARE_API_TOKEN (Pages:Edit) + CLOUDFLARE_ACCOUNT_ID from Hector's Cloudflare account.
+# Without them nothing is deployed and the live check below still runs, so drift shows red instead of passing quietly.
+# The daily run deploys nothing: it only checks that production still serves main.
+name: deploy
+on:
+  push:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 7 * * *'
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      PAGES_PROJECT: ${{ vars.PAGES_PROJECT || 'openride' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Seam tests (gate)
+        run: node test.js
+      - name: Deploy to Cloudflare Pages
+        if: github.event_name != 'schedule' && env.CLOUDFLARE_API_TOKEN != ''
+        run: npx --yes wrangler@4 pages deploy . --project-name "$PAGES_PROJECT" --branch "$GITHUB_REF_NAME" --commit-hash "$GITHUB_SHA" --commit-message "$(git log -1 --format=%s)" --commit-dirty=true
+      - name: No deploy credentials
+        if: github.event_name != 'schedule' && env.CLOUDFLARE_API_TOKEN == ''
+        run: echo "::warning::CLOUDFLARE_API_TOKEN secret not set; nothing deployed. The live check below decides whether production still matches main."
+      - name: Live == GitHub (production)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          for i in $(seq 1 10); do
+            if node test.js --live; then exit 0; fi
+            echo "live does not match main yet (try $i/10); waiting 30 s"
+            sleep 30
+          done
+          echo "::error::https://openride.dawnstudio.app/ does not serve main ($GITHUB_SHA). Deploy is not done."
+          exit 1

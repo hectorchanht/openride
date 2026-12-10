@@ -42,10 +42,15 @@ When work lands, update the status pill, the STATUS paragraph and the Status lin
 
 ## Deploy
 Cloudflare Pages serves https://openride.dawnstudio.app/ (no build step; the repo root is served as-is).
-**As of 2026-12-06 the Pages project is NOT git-connected**: pushes to `main` get no "Cloudflare Pages" check
-(sibling repos such as openrent / openhealth do), and the live site stayed on `0a9a2ac` after `2e40484` was pushed.
-Until it is connected, a deploy needs Hector's Cloudflare account: either connect this repo in the Pages dashboard
-(production branch `main`, no build command, output dir `/`), or run `npx wrangler pages deploy . --project-name <project>`
-with that account's token. Once connected: push to `main` = deploy; other branches get preview deployments.
-Order either way: `node test.js` green → deploy → `node test.js --live` green. If `--live` fails, the deploy is not done.
+Push to deploy is `.github/workflows/deploy.yml`: on every push it runs `node test.js` (gate) →
+`wrangler pages deploy . --branch <branch>` → on `main`, `node test.js --live` (retried 10 × 30 s). `main` = production;
+any other branch = a Pages preview, never production. A daily run deploys nothing and only checks that production still
+serves `main`, so drift turns the run red. `node test.js` asserts this gate order and that no step may fail quietly.
+
+The workflow deploys only once the repo has the secrets `CLOUDFLARE_API_TOKEN` (Cloudflare Pages: Edit) and
+`CLOUDFLARE_ACCOUNT_ID` from Hector's Cloudflare account (optional repo variable `PAGES_PROJECT`, default `openride`).
+Until then nothing is deployed, the `--live` step stays red, and the live site stays on `0a9a2ac` (found 2026-12-10:
+live index.html MD5 `525159c53fecab39d4c6cf694e37ab1c` = the founding page). Connecting the repo in the Pages dashboard
+(production branch `main`, no build command, output dir `/`) also works; the `--live` step then checks that deploy.
+If `--live` fails, the deploy is not done.
 When a service-worker shell file changes, bump `VERSION` in `sw.js`.

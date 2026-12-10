@@ -155,6 +155,20 @@ if (pill && statusPara) {
   ok(readme.includes('Live: ' + LIVE), 'README names the live URL');
 }
 
+// --- push to deploy: the workflow keeps the gate order and never hides drift ----------
+{
+  const wf = fs.existsSync(path.join(__dirname, '.github/workflows/deploy.yml')) ? read('.github/workflows/deploy.yml').toString('utf8') : '';
+  ok(!!wf, 'deploy workflow exists (.github/workflows/deploy.yml)');
+  const at = s => wf.indexOf(s);
+  ok(at('run: node test.js') > 0 && at('run: node test.js') < at('wrangler@4 pages deploy'), 'deploy runs only after node test.js');
+  ok(at('wrangler@4 pages deploy') > 0 && at('wrangler@4 pages deploy') < at('if node test.js --live'), 'node test.js --live runs after the deploy');
+  ok(/pages deploy \. /.test(wf), 'deploy serves the repo root as-is (no build step)');
+  ok(/--branch "\$GITHUB_REF_NAME"/.test(wf), 'only main reaches production; other branches deploy as previews');
+  ok(/if: github\.ref == 'refs\/heads\/main'/.test(wf) && /exit 1/.test(wf), 'live check on main fails the run when production does not serve main');
+  ok(!/continue-on-error/.test(wf), 'no deploy step is allowed to fail quietly');
+  ok(/schedule:/.test(wf) && /github\.event_name != 'schedule' && env\.CLOUDFLARE_API_TOKEN != ''/.test(wf), 'daily run checks drift without redeploying');
+}
+
 // --- coverage burn 2026-12-07: edge cases of the paths every trip goes through -------
 // known(): a confirmed product bug, reported not fixed. Prints KNOWN BUG while it stands (suite stays green);
 // once the bug is fixed it counts as a normal pass, so flip it to ok() then.
