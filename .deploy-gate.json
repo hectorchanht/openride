@@ -1,0 +1,4 @@
+{
+  "allow_md": [],
+  "exclude": ["test.js", "test-app.js"]
+}

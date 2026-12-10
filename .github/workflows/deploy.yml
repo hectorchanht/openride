@@ -1,5 +1,8 @@
 # Push to deploy: deployed == in GitHub.
-# Order: node test.js green -> wrangler pages deploy -> node test.js --live green. If --live fails, the run is red.
+# Order: node test.js green -> Dawn deploy gate (stage git-tracked files, never-ship list) ->
+# wrangler pages deploy of the GATED set only -> node test.js --live green. If --live fails, the run is red.
+# The gate is the shared one (hectorchanht/dawn-test-kit deploy-gate.yml); README.md, test files and
+# dot-paths never reach production (.deploy-gate.json lists the exclusions).
 # main = production (https://openride.dawnstudio.app/); any other branch = a Pages preview deployment, never production.
 # Needs repo secrets CLOUDFLARE_API_TOKEN (Pages:Edit) + CLOUDFLARE_ACCOUNT_ID from Hector's Cloudflare account.
 # Without them nothing is deployed and the live check below still runs, so drift shows red instead of passing quietly.
@@ -14,7 +17,22 @@ concurrency:
   group: deploy-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Seam tests (gate)
+        run: node test.js
+  gate:
+    needs: test
+    uses: hectorchanht/dawn-test-kit/.github/workflows/deploy-gate.yml@main
+    with:
+      live-base: https://openride.dawnstudio.app/
   deploy:
+    needs: gate
     runs-on: ubuntu-latest
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -25,11 +43,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Seam tests (gate)
-        run: node test.js
+      - name: Gated deploy set (exactly the bytes that passed the gate)
+        uses: actions/download-artifact@v4
+        with:
+          name: deploy-set
+          path: ${{ runner.temp }}/deploy-set
       - name: Deploy to Cloudflare Pages
         if: github.event_name != 'schedule' && env.CLOUDFLARE_API_TOKEN != ''
-        run: npx --yes wrangler@4 pages deploy . --project-name "$PAGES_PROJECT" --branch "$GITHUB_REF_NAME" --commit-hash "$GITHUB_SHA" --commit-message "$(git log -1 --format=%s)" --commit-dirty=true
+        run: npx --yes wrangler@4 pages deploy "$RUNNER_TEMP/deploy-set" --project-name "$PAGES_PROJECT" --branch "$GITHUB_REF_NAME" --commit-hash "$GITHUB_SHA" --commit-message "$(git log -1 --format=%s)" --commit-dirty=true
       - name: No deploy credentials
         if: github.event_name != 'schedule' && env.CLOUDFLARE_API_TOKEN == ''
         run: echo "::warning::CLOUDFLARE_API_TOKEN secret not set; nothing deployed. The live check below decides whether production still matches main."

@@ -162,7 +162,11 @@ if (pill && statusPara) {
   const at = s => wf.indexOf(s);
   ok(at('run: node test.js') > 0 && at('run: node test.js') < at('wrangler@4 pages deploy'), 'deploy runs only after node test.js');
   ok(at('wrangler@4 pages deploy') > 0 && at('wrangler@4 pages deploy') < at('if node test.js --live'), 'node test.js --live runs after the deploy');
-  ok(/pages deploy \. /.test(wf), 'deploy serves the repo root as-is (no build step)');
+  ok(/uses: hectorchanht\/dawn-test-kit\/\.github\/workflows\/deploy-gate\.yml@main/.test(wf) && /needs: gate/.test(wf), 'deploy waits for the shared Dawn deploy gate');
+  ok(/pages deploy "\$RUNNER_TEMP\/deploy-set"/.test(wf) && !/pages deploy \. /.test(wf), 'deploy ships only the gated set, never the raw repo root');
+  const gcfg = JSON.parse(read('.deploy-gate.json').toString('utf8'));
+  ok(Array.isArray(gcfg.allow_md) && gcfg.allow_md.length === 0, 'no markdown ships (README stays in GitHub)');
+  ok(['test.js', 'test-app.js'].every(f => gcfg.exclude.includes(f)), 'test files never ship');
   ok(/--branch "\$GITHUB_REF_NAME"/.test(wf), 'only main reaches production; other branches deploy as previews');
   ok(/if: github\.ref == 'refs\/heads\/main'/.test(wf) && /exit 1/.test(wf), 'live check on main fails the run when production does not serve main');
   ok(!/continue-on-error/.test(wf), 'no deploy step is allowed to fail quietly');
@@ -278,6 +282,10 @@ let swTest = Promise.resolve();
 // --- deployed == in GitHub ----------------------------------------------------
 const LIVE_FILES = ['index.html', 'og.png', 'favicon.svg', 'app.js', 'planner.js', 'sw.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png'];
+{
+  const gcfg = JSON.parse(read('.deploy-gate.json').toString('utf8'));
+  ok(LIVE_FILES.every(f => !gcfg.exclude.includes(f) && !f.startsWith('.') && !f.endsWith('.md')), 'every live-checked file is in the gated deploy set');
+}
 async function live() {
   const md5 = b => crypto.createHash('md5').update(b).digest('hex');
   for (const f of LIVE_FILES) {
