@@ -135,7 +135,7 @@ ok(!/(^|[},])\s*svg\s*\{/.test(css), 'no global svg{} rule (it squashed the Leaf
 ok(/\[hidden\]\{display:none!important\}/.test(css), '[hidden] always hides, even on display:flex/grid blocks');
 
 // --- Dawn Analytics (shared fleet module) -------------------------------------
-ok(html.includes("var PH_KEY = 'phc_") && html.includes("$lib: 'dawn-analytics'") && html.includes("$lib_version: '1.1.0'"), 'Dawn Analytics fleet module inlined (v1.1.0)');
+ok(html.includes("var PH_KEY = 'phc_") && html.includes("$lib: 'dawn-analytics'") && html.includes("$lib_version: '1.2.0'") && html.includes("$ip: '0.0.0.0'"), 'Dawn Analytics fleet module inlined (v1.2.0, IP guardrail)');
 ok(/DA\.init\(\{ game: 'openride', type: 'app'/.test(html), 'analytics tagged game=openride type=app');
 ok(/DA\.setOptOut/.test(html), 'analytics opt-out wired in the footer');
 [...appJs.matchAll(/track\('([a-z_]+)', (\{[^}]*\})/g)].forEach(m =>
