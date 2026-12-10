@@ -1,0 +1,256 @@
+// app.js behaviour tests (coverage burn 2026-12-09) — runs the real app.js + planner.js against a tiny fake DOM,
+// fake fetch and fake storage. No dependencies. Called from test.js: require('./test-app.js')(ok, known).
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const SRC = { app: fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8'), planner: fs.readFileSync(path.join(__dirname, 'planner.js'), 'utf8') };
+const unesc = s => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+const flush = async (n = 30) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+
+/* ---------- fake DOM: just what app.js touches ---------- */
+class El {
+  constructor(tag, attrs) {
+    this.tag = tag; this.attrs = Object.assign({}, attrs || {}); this.dataset = {}; this.listeners = {}; this.kids = [];
+    this.value = ''; this.hidden = false; this.disabled = false; this.textContent = ''; this._html = '';
+    const cls = new Set((this.attrs.class || '').split(/\s+/).filter(Boolean));
+    this.classList = { contains: c => cls.has(c), add: c => cls.add(c), remove: c => cls.delete(c), toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)) };
+    Object.keys(this.attrs).forEach(k => { if (k.startsWith('data-')) this.dataset[k.slice(5).replace(/-(\w)/g, (m, c) => c.toUpperCase())] = unesc(this.attrs[k]); });
+  }
+  get innerHTML() { return this._html; }
+  set innerHTML(h) {
+    this._html = h; this.kids = [];
+    const re = /<([a-z]+)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>/g; let m;
+    while ((m = re.exec(h))) {
+      const attrs = {}; (m[2].match(/[\w-]+(?:="[^"]*")?/g) || []).forEach(a => { const i = a.indexOf('='); if (i < 0) attrs[a] = ''; else attrs[a.slice(0, i)] = a.slice(i + 2, -1); });
+      this.kids.push(new El(m[1], attrs));
+    }
+  }
+  matches(sel) {
+    if (sel[0] === '.') return this.classList.contains(sel.slice(1));
+    const d = /^\[data-([\w-]+)\]$/.exec(sel); if (d) return d[1].replace(/-(\w)/g, (x, c) => c.toUpperCase()) in this.dataset;
+    return this.tag === sel;
+  }
+  querySelectorAll(sel) { return this.kids.filter(k => k.matches(sel)); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
+  dispatch(t, ev) { ev = Object.assign({ target: this, preventDefault() {}, stopPropagation() {} }, ev || {}); (this.listeners[t] || []).forEach(f => f.call(this, ev)); }
+  click() { this.dispatch('click'); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  focus() {} scrollIntoView() {}
+}
+
+const IDS = ['langBtn', 'plan', 'planForm', 'fromQ', 'locBtn', 'fromResults', 'swapBtn', 'toQ', 'toResults', 'saved', 'planMsg',
+  'planBtn', 'out', 'modes', 'fare', 'saveRow', 'saveHome', 'saveWork', 'saveFav', 'map', 'recent'];
+
+const osrm = (distance, duration) => ({ code: 'Ok', routes: [{ distance, duration, geometry: { coordinates: [[-114, 51], [-114.1, 51.1]] } }] });
+const ROUTES = { 'routed-car': osrm(5000, 600), 'routed-foot': osrm(4800, 3600), 'routed-bike': osrm(4900, 1200) };
+const defaultRoutes = url => { const p = Object.keys(ROUTES).find(k => url.includes('/' + k + '/')); return p ? { status: 200, body: ROUTES[p] } : null; };
+
+/* Boot the real app. respond(url) → {status, body} | 'hold' (stays pending until released) | 'throw'. */
+function boot(opts) {
+  opts = opts || {};
+  const el = {}; IDS.forEach(id => { el[id] = new El('div', { id }); });
+  el.out.hidden = true; el.fare.hidden = true; el.saveRow.hidden = true;
+  ['saveHome', 'saveWork', 'saveFav'].forEach(id => { const l = new El('span', { 'data-en': id, 'data-zh': id + '-zh' }); l.textContent = id; el[id].kids = [l]; });
+  const store = Object.assign({}, opts.storage || {});
+  const urls = [], tracks = [], fetches = [];
+  const respond = opts.respond || (() => null);
+  const fetch = url => new Promise((resolve, reject) => {
+    const f = { url, resolve: (status, body) => resolve({ ok: status < 400, status, json: async () => body }), reject: () => reject(new Error('net')) };
+    fetches.push(f);
+    const r = respond(url) || defaultRoutes(url);
+    if (r === 'hold') return;
+    if (r === 'throw' || !r) return f.reject();
+    f.resolve(r.status, r.body);
+  });
+  const geo = opts.geo;
+  const win = {
+    document: { getElementById: id => el[id] || null, querySelectorAll: sel => ['saveHome', 'saveWork', 'saveFav'].map(id => el[id].kids[0]).filter(k => k.matches(sel)), documentElement: {} },
+    location: { search: opts.search || '', pathname: '/', hash: '', protocol: 'http:' },
+    history: { replaceState: (a, b, u) => urls.push(u) },
+    localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
+    navigator: geo ? { geolocation: geo } : {},
+    fetch, setTimeout: f => setImmediate(f), URLSearchParams, Promise, JSON, Math, String, Array, Object, Error, isFinite,
+    DA: { track: (e, p) => tracks.push([e, p]) }
+  };
+  win.window = win; win.self = win;
+  const ctx = vm.createContext(win);
+  vm.runInContext(SRC.planner, ctx);
+  let bootError = null;
+  try { vm.runInContext(SRC.app, ctx); } catch (e) { bootError = e; }
+  return { el, store, urls, tracks, fetches, bootError, url: () => urls[urls.length - 1], P: win.OpenRide };
+}
+const Q = '?from=51,-114&fn=Tower&to=51.1,-114.1&tn=U%20of%20C';
+
+module.exports = async function (ok, known) {
+  { // boot from a shared link plans all three modes, shows the fare, remembers the trip
+    const a = boot({ search: Q });
+    ok(!a.bootError, 'app boots from a shared link' + (a.bootError ? ': ' + a.bootError.message : ''));
+    ok(a.el.fromQ.value === 'Tower' && a.el.toQ.value === 'U of C', 'shared link fills both fields');
+    ok(a.fetches.length === 3 && a.fetches.every(f => f.url.startsWith('https://routing.openstreetmap.de/')), 'shared link routes all 3 modes at once');
+    ok(!a.el.out.hidden && a.el.planBtn.disabled, 'results open, plan button busy while routing');
+    await flush();
+    ok(!a.el.planBtn.disabled && a.el.planBtn.getAttribute('aria-busy') === 'false', 'plan button released after routing');
+    const m = a.el.modes.innerHTML;
+    ok(m.includes('10 min') && m.includes('1 h') && m.includes('20 min') && m.includes('5.0 km'), 'each mode shows its own time and distance');
+    ok(/mode-drive sel/.test(m) && /aria-pressed="true"/.test(m), 'drive is the selected mode by default');
+    const est = a.P.fareEstimate(5000, 600);
+    ok(!a.el.fare.hidden && a.el.fare.innerHTML.includes('CA$' + est.low + '–' + est.high), 'fare card shows the drive-based estimate CA$' + est.low + '–' + est.high);
+    ok(/m\.uber\.com/.test(a.el.fare.innerHTML) && /ride\.lyft\.com/.test(a.el.fare.innerHTML) && !a.el.saveRow.hidden, 'fare card links out to Uber and Lyft; save row shown');
+    const rec = JSON.parse(a.store['openride-recent'] || '[]');
+    ok(rec.length === 1 && rec[0].from.name === 'Tower' && rec[0].to.name === 'U of C', 'planned trip saved to recent trips');
+    ok(/class="trip"/.test(a.el.recent.innerHTML) && a.el.recent.innerHTML.includes('Tower'), 'recent list re-rendered with the new trip');
+    ok(a.tracks.some(t => t[0] === 'plan_route' && t[1].ok_modes === 3), 'plan_route tracked with 3 working modes');
+    // pick a mode
+    a.el.modes.querySelectorAll('.modebtn').find(b => b.dataset.m === 'walk').click();
+    ok(/mode=walk/.test(a.url()) && /mode-walk sel/.test(a.el.modes.innerHTML), 'choosing walk updates selection and URL');
+    // language switch re-renders results and URL
+    a.el.langBtn.click();
+    ok(/lang=zh/.test(a.url()) && a.el.langBtn.textContent === 'EN' && a.el.modes.innerHTML.includes('分鐘'), 'language switch: URL, toggle label and results in 繁中');
+    ok(a.el.saveHome.kids[0].textContent === 'saveHome-zh', 'language switch swaps data-en/data-zh labels');
+  }
+  { // one mode fails → "No route" + Retry; retry recovers just that mode
+    let bikeDown = true;
+    const a = boot({ search: Q, respond: u => (u.includes('routed-bike') && bikeDown ? { status: 503, body: {} } : null) });
+    await flush();
+    const m = a.el.modes.innerHTML;
+    ok(m.includes('No route') && /class="link retry" data-m="bike"/.test(m), 'failed mode shows "No route" with Retry (never 0 min)');
+    ok(m.includes('10 min') && !a.el.fare.hidden, 'other modes and fare still shown when one fails');
+    ok(a.tracks.some(t => t[0] === 'plan_route' && t[1].ok_modes === 2), 'plan_route counts only working modes');
+    known(!/<li class="mode mode-bike[^]*?<button[^>]*modebtn[^]*?<button[^]*?<\/li>/.test(m),
+      'app.js renderRoutes nests the Retry <button> inside the mode <button> (invalid HTML: browsers split it out, so the e.target "retry" guard is dead and layout differs)');
+    bikeDown = false;
+    const n = a.fetches.length;
+    a.el.modes.querySelector('.retry').click();
+    ok(a.fetches.length === n + 1 && a.fetches[n].url.includes('routed-bike'), 'Retry refetches only the failed mode');
+    await flush();
+    ok(a.el.modes.innerHTML.includes('20 min') && !a.el.modes.innerHTML.includes('No route'), 'Retry fills the mode in');
+  }
+  { // route server unreachable for every mode: no fare, no crash
+    const a = boot({ search: Q, respond: u => (u.includes('routing') ? 'throw' : null) });
+    await flush();
+    ok((a.el.modes.innerHTML.match(/No route/g) || []).length === 3 && a.el.fare.hidden, 'all routes down: three "No route", fare hidden');
+    ok(!a.el.planBtn.disabled, 'all routes down: plan button released');
+  }
+  { // race: a newer plan replaces an older one still in flight
+    let hold = true;
+    const a = boot({ search: Q, respond: u => (hold && u.includes('routing') ? 'hold' : null) });
+    const first = a.fetches.slice();
+    hold = false; a.el.swapBtn.click();              // swap → new plan (answers at once)
+    ok(a.el.fromQ.value === 'U of C' && a.el.toQ.value === 'Tower' && /fn=U\+of\+C/.test(a.url()), 'swap exchanges fields and URL');
+    hold = true;                                      // hold the swapped plan too, then let the old one land
+    a.fetches.length = 0;
+    a.el.swapBtn.click(); a.el.swapBtn.click();       // back and forth: a third plan, held
+    const third = a.fetches.slice();
+    first.forEach(f => f.resolve(200, osrm(99000, 99000)));
+    await flush();
+    ok(!a.el.modes.innerHTML.includes('27 h'), 'late answer of a replaced plan is ignored');
+    known(a.el.planBtn.disabled, 'app.js plan(): an older plan finishing re-enables the plan button while a newer plan is still routing (busy(btn,false) runs before the "replaced" check)');
+    third.forEach(f => f.resolve(200, osrm(1000, 120)));
+    await flush();
+    ok(a.el.modes.innerHTML.includes('2 min') && !a.el.planBtn.disabled, 'newest plan shows and releases the button');
+    const rec = JSON.parse(a.store['openride-recent']);
+    ok(rec.length === 1 && rec[0].from.name === 'U of C' && rec[0].to.name === 'Tower', 'recent trips: only the plan that finished current is saved (got ' + rec.length + ')');
+  }
+  { // typed search: local first, worldwide fallback, then both ends, then plan
+    const a = boot({ respond: u => {
+      if (!u.includes('nominatim')) return null;
+      if (/q=Banff/.test(u)) return /bounded=1/.test(u) ? { status: 200, body: [] } : { status: 200, body: [{ lat: '51.17', lon: '-115.57', name: 'Banff' }] };
+      if (/q=Tower/.test(u)) return { status: 200, body: [{ lat: '51.04', lon: '-114.06', name: 'Tower' }] };
+      return { status: 200, body: [] };
+    } });
+    a.el.planForm.dispatch('submit');
+    ok(a.el.planMsg.textContent === 'Set a start and a destination first.' && !a.el.planBtn.disabled, 'plan with empty fields asks for both and releases the button');
+    a.el.fromQ.value = 'Tower'; a.el.toQ.value = 'Banff';
+    a.el.planForm.dispatch('submit');
+    ok(a.el.planBtn.disabled && /<li class="sk">/.test(a.el.fromResults.innerHTML), 'searching shows a skeleton and a busy button');
+    await flush();
+    const nom = a.fetches.filter(f => f.url.includes('nominatim')).map(f => f.url);
+    ok(nom.length === 3 && /q=Tower/.test(nom[0]) && /q=Banff/.test(nom[1]) && /q=Banff/.test(nom[2]), 'start searched before destination (3 Nominatim calls: ' + nom.length + ')');
+    ok(/bounded=1/.test(nom[1]) && /viewbox=-114\.51/.test(nom[1]) && /bounded=0/.test(nom[2]), 'destination searched near the start first, worldwide only after nothing local');
+    ok(a.el.toQ.value === 'Banff' && /to=51\.17%2C-115\.57/.test(a.url()), 'single match is taken and written to the URL');
+    ok(a.fetches.filter(f => f.url.includes('routing')).length === 3 && !a.el.planBtn.disabled, 'both ends found → all modes routed');
+    // editing a field drops the settled place
+    a.el.toQ.value = 'Banf'; a.el.toQ.dispatch('input');
+    ok(!/to=/.test(a.url()), 'editing a found place clears it from the URL');
+    // Enter in a field searches that field
+    const n = a.fetches.length; a.el.toQ.value = 'Tower'; a.el.toQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    ok(a.fetches.length > n && a.el.toQ.value === 'Tower', 'Enter in a field searches it');
+  }
+  { // several matches: escaped pick list; the pick continues the plan
+    const a = boot({ respond: u => {
+      if (!u.includes('nominatim')) return null;
+      if (/q=Main/.test(u)) return { status: 200, body: [{ lat: '51', lon: '-114', name: '<img src=x onerror=alert(1)>', display_name: 'A "St"' }, { lat: '51.2', lon: '-114.2', name: 'Main B' }] };
+      return { status: 200, body: [{ lat: '51.1', lon: '-114.1', name: 'Dest' }] };
+    } });
+    a.el.fromQ.value = 'Main'; a.el.toQ.value = 'Dest';
+    a.el.planForm.dispatch('submit');
+    await flush();
+    const l = a.el.fromResults.innerHTML;
+    ok(l.includes('Choose a place') && (l.match(/class="pick"/g) || []).length === 2, 'several matches → pick list');
+    ok(!l.includes('<img') && l.includes('&lt;img src=x onerror=alert(1)&gt;') && l.includes('A &quot;St&quot;'), 'place names from Nominatim are HTML-escaped in the pick list');
+    ok(!a.fetches.some(f => /q=Dest/.test(f.url)) && !a.el.planBtn.disabled, 'destination waits for the pick; button not left busy');
+    a.el.fromResults.querySelectorAll('.pick')[1].click();
+    await flush();
+    ok(a.el.fromQ.value === 'Main B' && a.fetches.some(f => /q=Dest/.test(f.url)) && a.fetches.filter(f => f.url.includes('routing')).length === 3, 'the pick sets the start, searches the destination and plans');
+  }
+  { // search failures are explained, never silent
+    const a = boot({ respond: u => (u.includes('nominatim') ? (/q=down/.test(u) ? { status: 500, body: {} } : { status: 200, body: [] }) : null) });
+    a.el.fromQ.value = 'down'; a.el.fromQ.dispatch('keydown', { key: 'Enter' }); await flush();
+    ok(a.el.fromResults.innerHTML.includes('not answering') && !a.el.fromResults.hidden, 'Nominatim error → "not answering" message');
+    a.el.fromQ.value = '<b>zz'; a.el.fromQ.dispatch('keydown', { key: 'Enter' }); await flush();
+    ok(a.el.fromResults.innerHTML.includes('No place found for “&lt;b&gt;zz”'), 'no match → escaped "No place found" message');
+  }
+  { // saved places: save, chip, chip fills the empty end
+    const a = boot({ search: Q });
+    await flush();
+    a.el.saveHome.click();
+    ok(JSON.parse(a.store['openride-home']).name === 'U of C' && a.el.saveHome.kids[0].textContent === 'Saved', 'Set as Home stores the destination and confirms');
+    a.el.saveFav.click(); a.el.saveFav.click();
+    ok(JSON.parse(a.store['openride-favs']).length === 1, 'saving the same destination twice keeps one favourite');
+    ok(/c-home/.test(a.el.saved.innerHTML) && /c-fav/.test(a.el.saved.innerHTML) && !a.el.saved.hidden, 'home and favourite chips shown');
+    const b = boot({ storage: { 'openride-home': a.store['openride-home'], 'openride-work': JSON.stringify({ lat: 51.05, lon: -114.07, name: 'Work "HQ"' }) } });
+    ok(!b.el.saved.hidden && b.el.saved.querySelectorAll('.chip').length === 2, 'chips render from storage on boot');
+    b.el.saved.querySelector('.c-work').click();
+    ok(b.el.fromQ.value === 'Work "HQ"' && /from=51\.05/.test(b.url()), 'a chip with both fields empty fills the start (quotes survive)');
+    b.el.saved.querySelector('.c-home').click();
+    ok(b.el.toQ.value === 'U of C' && b.fetches.filter(f => f.url.includes('routing')).length === 3, 'a second chip fills the destination and plans');
+  }
+  { // recent trips: one tap re-plans
+    const trip = { from: { lat: 51, lon: -114, name: '' }, to: { lat: 51.1, lon: -114.1, name: 'B' } };
+    const a = boot({ storage: { 'openride-recent': JSON.stringify([trip]) } });
+    ok(a.el.recent.innerHTML.includes('51,-114') && a.el.recent.innerHTML.includes('>B<'), 'recent trip without a name shows its coordinates');
+    a.el.recent.querySelector('.trip').click();
+    ok(a.fetches.filter(f => f.url.includes('routing')).length === 3 && /to=51\.1/.test(a.url()), 'tapping a recent trip re-plans it');
+    const e = boot();
+    ok(e.el.recent.innerHTML.includes('Trips you plan appear here'), 'no recent trips → explanatory empty state');
+  }
+  { // corrupt storage must not kill the app (lsGet already guards bad JSON; the shape is not guarded)
+    const a = boot({ storage: { 'openride-recent': '[null]' } });
+    known(!a.bootError, 'app.js renderRecent crashes boot on a recent list holding a null entry (' + (a.bootError && a.bootError.message) + ')');
+    const b = boot({ storage: { 'openride-favs': '{"a":1}' } });
+    known(!b.bootError, 'app.js renderSaved crashes boot when stored favourites are not an array (' + (b.bootError && b.bootError.message) + ')');
+    const c = boot({ storage: { 'openride-recent': '{bad json', 'openride-favs': 'nul' } });
+    ok(!c.bootError, 'unparseable storage is ignored at boot');
+  }
+  { // my location
+    let ask = null;
+    const geo = { getCurrentPosition: (ok2, err) => { ask = { ok2, err }; } };
+    const a = boot({ geo, search: '?to=51.1,-114.1&tn=B' });
+    a.el.locBtn.click();
+    ok(a.el.locBtn.disabled && a.el.locBtn.classList.contains('busy'), 'My location: button busy with spinner while locating');
+    ask.ok2({ coords: { latitude: 51.0123456, longitude: -114.0123456 } });
+    ok(!a.el.locBtn.disabled && a.el.fromQ.value === 'My location' && /from=51\.01235%2C-114\.01235/.test(a.url()), 'location fix fills the start (rounded) and releases the button');
+    ok(a.fetches.filter(f => f.url.includes('routing')).length === 3, 'location fix with a destination plans at once');
+    a.el.locBtn.click(); ask.err({});
+    ok(!a.el.locBtn.disabled && a.el.fromResults.innerHTML.includes('Location unavailable'), 'location refused → message, button released');
+    const b = boot();
+    b.el.locBtn.click();
+    ok(b.el.fromResults.innerHTML.includes('Location unavailable'), 'no geolocation API → message');
+  }
+  ok(boot().el.map.innerHTML.includes('Map unavailable'), 'no Leaflet → planner still boots, map says it is off');
+};
