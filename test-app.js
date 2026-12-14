@@ -69,13 +69,14 @@ function boot(opts) {
   const geo = opts.geo;
   const win = {
     document: { getElementById: id => el[id] || null, querySelectorAll: sel => ['saveHome', 'saveWork', 'saveFav'].map(id => el[id].kids[0]).filter(k => k.matches(sel)), documentElement: {} },
-    location: { search: opts.search || '', pathname: '/', hash: '', protocol: 'http:' },
+    location: { search: opts.search || '', pathname: '/', hash: '', protocol: opts.protocol || 'http:' },
     history: { replaceState: (a, b, u) => urls.push(u) },
     localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
-    navigator: geo ? { geolocation: geo } : {},
+    navigator: Object.assign(geo ? { geolocation: geo } : {}, opts.serviceWorker ? { serviceWorker: opts.serviceWorker } : {}),
     fetch, setTimeout: f => setImmediate(f), URLSearchParams, Promise, JSON, Math, String, Array, Object, Error, isFinite,
     DA: { track: (e, p) => tracks.push([e, p]) }
   };
+  if (opts.L) win.L = opts.L;
   win.window = win; win.self = win;
   const ctx = vm.createContext(win);
   vm.runInContext(SRC.planner, ctx);
@@ -253,4 +254,79 @@ module.exports = async function (ok, known) {
     ok(b.el.fromResults.innerHTML.includes('Location unavailable'), 'no geolocation API → message');
   }
   ok(boot().el.map.innerHTML.includes('Map unavailable'), 'no Leaflet → planner still boots, map says it is off');
+
+  // --- coverage burn 2026-12-14 (b): map drawing, analytics events, save edge cases, swap, SW registration ---
+  { // map with Leaflet: markers at both ends, the selected mode's line drawn in [lat, lon] order
+    const log = [];
+    const mk = (kind, ll, o) => ({ kind, ll, o, addTo(g) { g.items.push(this); return this; }, getBounds() { return ll; } });
+    const L = {
+      map: (id, o) => { const m = { id, setView(c, z) { log.push(['view', c, z]); return m; }, fitBounds(b) { log.push(['fit', b]); } }; L.m = m; return m; },
+      tileLayer: (url) => { log.push(['tiles', url]); return { addTo() { return this; } }; },
+      layerGroup: () => { const g = { items: [], clears: 0, clearLayers() { g.items = []; g.clears++; }, addTo() { return g; } }; L.g = g; return g; },
+      circleMarker: (ll, o) => mk('marker', ll, o),
+      polyline: (ll, o) => mk('line', ll, o)
+    };
+    let walkLine = [[-114.2, 51.2], [-114.3, 51.3]];
+    const a = boot({ search: Q, L, respond: u => (u.includes('routed-foot') ? { status: 200, body: { code: 'Ok', routes: [{ distance: 4800, duration: 3600, geometry: { coordinates: walkLine } }] } } : null) });
+    ok(!a.bootError && L.m && L.m.id === 'map' && !a.el.map.innerHTML.includes('Map unavailable'), 'Leaflet present → map built in #map');
+    ok(log.some(x => x[0] === 'tiles' && x[1] === 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'), 'map uses OpenStreetMap tiles');
+    ok(log.some(x => x[0] === 'view' && Math.abs(x[1][0] - 51.04) < 0.1 && Math.abs(x[1][1] + 114.07) < 0.1), 'map opens on Calgary');
+    const markers = () => L.g.items.filter(i => i.kind === 'marker').map(i => i.ll.join());
+    ok(markers().join('|') === '51,-114|51.1,-114.1', 'plan drops start and destination markers at [lat, lon] (got ' + markers().join('|') + ')');
+    await flush();
+    const lines = () => L.g.items.filter(i => i.kind === 'line');
+    ok(lines().length === 1 && lines()[0].ll.map(c => c.join()).join('|') === '51,-114|51.1,-114.1', 'drive route drawn with OSRM [lon,lat] flipped to [lat,lon]');
+    ok(log.filter(x => x[0] === 'fit').pop()[1] === lines()[0].ll, 'map zooms to the drawn route');
+    a.el.modes.querySelectorAll('.modebtn').find(b => b.dataset.m === 'walk').click();
+    ok(lines().length === 1 && lines()[0].ll[0].join() === '51.2,-114.2' && markers().length === 2, 'choosing walk redraws: one line (the walk route), markers kept');
+    ok(a.tracks.some(t => t[0] === 'mode_select' && t[1].mode === 'walk'), 'mode choice tracked (mode_select walk)');
+    const b = boot({ search: Q + '&mode=bike', L, respond: u => (u.includes('routed-bike') ? { status: 503, body: {} } : null) });
+    await flush();
+    ok(L.g.items.filter(i => i.kind === 'line').length === 0 && L.g.items.filter(i => i.kind === 'marker').length === 2, 'selected mode failed → markers only, no stale line');
+  }
+  { // analytics events the app sends carry no place data
+    const a = boot({ search: Q });
+    await flush();
+    a.el.fare.querySelectorAll('.out').find(x => x.dataset.p === 'lyft').click();
+    ok(a.tracks.some(t => t[0] === 'rideshare_out' && t[1].provider === 'lyft'), 'rideshare link click tracked with the provider');
+    a.el.langBtn.click();
+    ok(a.tracks.some(t => t[0] === 'lang_switch' && t[1].lang === 'zh'), 'language switch tracked');
+    a.el.saveWork.click();
+    ok(JSON.parse(a.store['openride-work']).name === 'U of C' && a.tracks.some(t => t[0] === 'save_place' && t[1].kind === 'work'), 'Set as Work stores the destination; save_place kind=work');
+    ok(/c-work/.test(a.el.saved.innerHTML), 'work chip shown after saving');
+    ok(!/51\.|Tower|U of C/.test(JSON.stringify(a.tracks)), 'no tracked event carries coordinates or place names');
+  }
+  { // "Saved" confirmation reverts; saving with no destination does nothing
+    const a = boot({ search: Q });
+    await flush();
+    a.el.saveFav.click();
+    ok(a.el.saveFav.kids[0].textContent === 'Saved', 'save shows "Saved"');
+    await flush();
+    ok(a.el.saveFav.kids[0].textContent === 'saveFav', '"Saved" reverts to the button label afterwards');
+    const b = boot({ search: '?from=51,-114&fn=A' });
+    b.el.saveHome.click(); b.el.saveFav.click();
+    ok(!('openride-home' in b.store) && !('openride-favs' in b.store) && b.el.saveHome.kids[0].textContent === 'saveHome', 'no destination → nothing saved, no "Saved" shown');
+  }
+  { // swap with only one end set: fields and URL swap, no routing
+    const a = boot({ search: '?from=51,-114&fn=A' });
+    a.el.toQ.value = 'typed';
+    a.el.swapBtn.click();
+    ok(a.el.fromQ.value === 'typed' && a.el.toQ.value === 'A' && /to=51%2C-114/.test(a.url()) && !/from=/.test(a.url()), 'swap with one end: fields and URL swap');
+    ok(a.fetches.length === 0 && a.el.out.hidden, 'swap with one end: nothing routed');
+  }
+  { // recent trip tap is tracked
+    const trip = { from: { lat: 51, lon: -114, name: 'A' }, to: { lat: 51.1, lon: -114.1, name: 'B' } };
+    const a = boot({ storage: { 'openride-recent': JSON.stringify([trip]) } });
+    a.el.recent.querySelector('.trip').click();
+    ok(a.el.fromQ.value === 'A' && a.el.toQ.value === 'B' && a.tracks.some(t => t[0] === 'replan_recent'), 'recent trip tap fills both fields and is tracked');
+  }
+  { // service worker registered only over https
+    const reg = [];
+    const sw = { register: u => { reg.push(u); return Promise.reject(new Error('blocked')); } };
+    const a = boot({ protocol: 'https:', serviceWorker: sw });
+    await flush();
+    ok(!a.bootError && reg.join() === '/sw.js', 'https → registers /sw.js; a failed registration is swallowed');
+    boot({ protocol: 'http:', serviceWorker: sw });
+    ok(reg.length === 1, 'http (local dev) → no service worker');
+  }
 };

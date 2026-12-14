@@ -276,6 +276,14 @@ let swTest = Promise.resolve();
     online = false;
     ok(await fire('https://openride.dawnstudio.app/app.js') === 'shell:/app.js', 'sw shell: served from cache when offline');
     ok(await fire('https://openride.dawnstudio.app/?from=51,-114') === 'shell:/', 'sw: offline deep link falls back to the shell');
+    // coverage burn 2026-12-14 (b): pinned Leaflet build is cache-first, other CDN paths untouched
+    const LJS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+    online = true; put.length = 0;
+    const first = await fire(LJS);
+    ok(first && first.url === LJS && put.includes(LJS), 'sw: pinned Leaflet fetched once and cached');
+    cache.set('/leaflet@1.9.4/dist/leaflet.js', 'cached-leaflet'); online = false;
+    ok(await fire(LJS) === 'cached-leaflet', 'sw: pinned Leaflet served from cache (offline map code)');
+    ok(fire('https://unpkg.com/leaflet@1.9.5/dist/leaflet.js') === null, 'sw: another Leaflet version is not cached');
   })().catch(e => ok(false, 'sw harness: ' + e.message));
 }
 
