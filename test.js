@@ -287,6 +287,31 @@ let swTest = Promise.resolve();
   })().catch(e => ok(false, 'sw harness: ' + e.message));
 }
 
+// --- coverage burn 2026-12-14 (c): service worker never caches error pages -------
+let swTest2 = null;
+{
+  const vm = require('vm');
+  const handlers = {}, put = [];
+  const caches = { open: async () => ({ put: (r) => put.push(r.url), addAll: async () => {} }), match: async () => null, keys: async () => [] };
+  let next = null;
+  const fakeFetch = async req => Object.assign({ url: req.url, clone() { return this; } }, next);
+  const self = { location: { origin: 'https://openride.dawnstudio.app' }, addEventListener: (n, f) => { handlers[n] = f; }, skipWaiting: async () => {}, clients: { claim: async () => {} } };
+  vm.runInContext(read('sw.js').toString('utf8'), vm.createContext({ self, caches, fetch: fakeFetch, URL }));
+  const fire = url => { let p = null; handlers.fetch({ request: { url, method: 'GET' }, respondWith: x => { p = x; } }); return p; };
+  const tick = () => new Promise(r => setImmediate(r));
+  swTest2 = (async () => {
+    next = { ok: false, status: 404 };
+    const r404 = await fire('https://openride.dawnstudio.app/app.js'); await tick();
+    ok(r404.status === 404 && put.length === 0, 'sw shell: a 404/5xx answer is passed through but never cached over the good copy');
+    next = { ok: false, status: 0, type: 'opaque' };
+    await fire('https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'); await tick();
+    ok(put.includes('https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'), 'sw: opaque (no-cors) Leaflet answer is cached');
+    put.length = 0; next = { ok: false, status: 500, type: 'cors' };
+    await fire('https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'); await tick();
+    ok(put.length === 0, 'sw: a failed Leaflet answer is not cached');
+  })().catch(e => ok(false, 'sw harness (c): ' + e.message));
+}
+
 // --- deployed == in GitHub ----------------------------------------------------
 const LIVE_FILES = ['index.html', 'og.png', 'favicon.svg', 'app.js', 'planner.js', 'sw.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png'];
@@ -498,6 +523,7 @@ const appTest = require('./test-app.js')(ok, known).catch(e => ok(false, 'app ha
 
 (async () => {
   await swTest;
+  await swTest2;
   await appTest;
   await analyticsTest;
   if (process.argv.includes('--live')) await live();
