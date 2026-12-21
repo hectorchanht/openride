@@ -69,19 +69,22 @@ function boot(opts) {
   const geo = opts.geo;
   const win = {
     document: { getElementById: id => el[id] || null, querySelectorAll: sel => ['saveHome', 'saveWork', 'saveFav'].map(id => el[id].kids[0]).filter(k => k.matches(sel)), documentElement: {} },
-    location: { search: opts.search || '', pathname: '/', hash: '', protocol: 'http:' },
+    location: { search: opts.search || '', pathname: '/', hash: '', protocol: opts.protocol || 'http:' },
     history: { replaceState: (a, b, u) => urls.push(u) },
-    localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
-    navigator: geo ? { geolocation: geo } : {},
-    fetch, setTimeout: f => setImmediate(f), URLSearchParams, Promise, JSON, Math, String, Array, Object, Error, isFinite,
+    localStorage: opts.storageThrows
+      ? { getItem: () => { throw new Error('SecurityError'); }, setItem: () => { throw new Error('QuotaExceededError'); } }
+      : { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
+    navigator: Object.assign(geo ? { geolocation: geo } : {}, opts.serviceWorker ? { serviceWorker: opts.serviceWorker } : {}),
+    fetch, setTimeout: (f, ms) => { if (opts.waits) opts.waits.push(ms || 0); setImmediate(f); }, URLSearchParams, Promise, JSON, Math, String, Array, Object, Error, isFinite,
     DA: { track: (e, p) => tracks.push([e, p]) }
   };
+  if (opts.L) win.L = opts.L;
   win.window = win; win.self = win;
   const ctx = vm.createContext(win);
   vm.runInContext(SRC.planner, ctx);
   let bootError = null;
   try { vm.runInContext(SRC.app, ctx); } catch (e) { bootError = e; }
-  return { el, store, urls, tracks, fetches, bootError, url: () => urls[urls.length - 1], P: win.OpenRide };
+  return { el, store, urls, tracks, fetches, bootError, url: () => urls[urls.length - 1], P: win.OpenRide, doc: win.document };
 }
 const Q = '?from=51,-114&fn=Tower&to=51.1,-114.1&tn=U%20of%20C';
 
@@ -253,4 +256,260 @@ module.exports = async function (ok, known) {
     ok(b.el.fromResults.innerHTML.includes('Location unavailable'), 'no geolocation API → message');
   }
   ok(boot().el.map.innerHTML.includes('Map unavailable'), 'no Leaflet → planner still boots, map says it is off');
+
+  // --- coverage burn 2026-12-14 (b): map drawing, analytics events, save edge cases, swap, SW registration ---
+  { // map with Leaflet: markers at both ends, the selected mode's line drawn in [lat, lon] order
+    const log = [];
+    const mk = (kind, ll, o) => ({ kind, ll, o, addTo(g) { g.items.push(this); return this; }, getBounds() { return ll; } });
+    const L = {
+      map: (id, o) => { const m = { id, setView(c, z) { log.push(['view', c, z]); return m; }, fitBounds(b) { log.push(['fit', b]); } }; L.m = m; return m; },
+      tileLayer: (url) => { log.push(['tiles', url]); return { addTo() { return this; } }; },
+      layerGroup: () => { const g = { items: [], clears: 0, clearLayers() { g.items = []; g.clears++; }, addTo() { return g; } }; L.g = g; return g; },
+      circleMarker: (ll, o) => mk('marker', ll, o),
+      polyline: (ll, o) => mk('line', ll, o)
+    };
+    let walkLine = [[-114.2, 51.2], [-114.3, 51.3]];
+    const a = boot({ search: Q, L, respond: u => (u.includes('routed-foot') ? { status: 200, body: { code: 'Ok', routes: [{ distance: 4800, duration: 3600, geometry: { coordinates: walkLine } }] } } : null) });
+    ok(!a.bootError && L.m && L.m.id === 'map' && !a.el.map.innerHTML.includes('Map unavailable'), 'Leaflet present → map built in #map');
+    ok(log.some(x => x[0] === 'tiles' && x[1] === 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'), 'map uses OpenStreetMap tiles');
+    ok(log.some(x => x[0] === 'view' && Math.abs(x[1][0] - 51.04) < 0.1 && Math.abs(x[1][1] + 114.07) < 0.1), 'map opens on Calgary');
+    const markers = () => L.g.items.filter(i => i.kind === 'marker').map(i => i.ll.join());
+    ok(markers().join('|') === '51,-114|51.1,-114.1', 'plan drops start and destination markers at [lat, lon] (got ' + markers().join('|') + ')');
+    await flush();
+    const lines = () => L.g.items.filter(i => i.kind === 'line');
+    ok(lines().length === 1 && lines()[0].ll.map(c => c.join()).join('|') === '51,-114|51.1,-114.1', 'drive route drawn with OSRM [lon,lat] flipped to [lat,lon]');
+    ok(log.filter(x => x[0] === 'fit').pop()[1] === lines()[0].ll, 'map zooms to the drawn route');
+    a.el.modes.querySelectorAll('.modebtn').find(b => b.dataset.m === 'walk').click();
+    ok(lines().length === 1 && lines()[0].ll[0].join() === '51.2,-114.2' && markers().length === 2, 'choosing walk redraws: one line (the walk route), markers kept');
+    ok(a.tracks.some(t => t[0] === 'mode_select' && t[1].mode === 'walk'), 'mode choice tracked (mode_select walk)');
+    const b = boot({ search: Q + '&mode=bike', L, respond: u => (u.includes('routed-bike') ? { status: 503, body: {} } : null) });
+    await flush();
+    ok(L.g.items.filter(i => i.kind === 'line').length === 0 && L.g.items.filter(i => i.kind === 'marker').length === 2, 'selected mode failed → markers only, no stale line');
+  }
+  { // analytics events the app sends carry no place data
+    const a = boot({ search: Q });
+    await flush();
+    a.el.fare.querySelectorAll('.out').find(x => x.dataset.p === 'lyft').click();
+    ok(a.tracks.some(t => t[0] === 'rideshare_out' && t[1].provider === 'lyft'), 'rideshare link click tracked with the provider');
+    a.el.langBtn.click();
+    ok(a.tracks.some(t => t[0] === 'lang_switch' && t[1].lang === 'zh'), 'language switch tracked');
+    a.el.saveWork.click();
+    ok(JSON.parse(a.store['openride-work']).name === 'U of C' && a.tracks.some(t => t[0] === 'save_place' && t[1].kind === 'work'), 'Set as Work stores the destination; save_place kind=work');
+    ok(/c-work/.test(a.el.saved.innerHTML), 'work chip shown after saving');
+    ok(!/51\.|Tower|U of C/.test(JSON.stringify(a.tracks)), 'no tracked event carries coordinates or place names');
+  }
+  { // "Saved" confirmation reverts; saving with no destination does nothing
+    const a = boot({ search: Q });
+    await flush();
+    a.el.saveFav.click();
+    ok(a.el.saveFav.kids[0].textContent === 'Saved', 'save shows "Saved"');
+    await flush();
+    ok(a.el.saveFav.kids[0].textContent === 'saveFav', '"Saved" reverts to the button label afterwards');
+    const b = boot({ search: '?from=51,-114&fn=A' });
+    b.el.saveHome.click(); b.el.saveFav.click();
+    ok(!('openride-home' in b.store) && !('openride-favs' in b.store) && b.el.saveHome.kids[0].textContent === 'saveHome', 'no destination → nothing saved, no "Saved" shown');
+  }
+  { // swap with only one end set: fields and URL swap, no routing
+    const a = boot({ search: '?from=51,-114&fn=A' });
+    a.el.toQ.value = 'typed';
+    a.el.swapBtn.click();
+    ok(a.el.fromQ.value === 'typed' && a.el.toQ.value === 'A' && /to=51%2C-114/.test(a.url()) && !/from=/.test(a.url()), 'swap with one end: fields and URL swap');
+    ok(a.fetches.length === 0 && a.el.out.hidden, 'swap with one end: nothing routed');
+  }
+  { // recent trip tap is tracked
+    const trip = { from: { lat: 51, lon: -114, name: 'A' }, to: { lat: 51.1, lon: -114.1, name: 'B' } };
+    const a = boot({ storage: { 'openride-recent': JSON.stringify([trip]) } });
+    a.el.recent.querySelector('.trip').click();
+    ok(a.el.fromQ.value === 'A' && a.el.toQ.value === 'B' && a.tracks.some(t => t[0] === 'replan_recent'), 'recent trip tap fills both fields and is tracked');
+  }
+  { // service worker registered only over https
+    const reg = [];
+    const sw = { register: u => { reg.push(u); return Promise.reject(new Error('blocked')); } };
+    const a = boot({ protocol: 'https:', serviceWorker: sw });
+    await flush();
+    ok(!a.bootError && reg.join() === '/sw.js', 'https → registers /sw.js; a failed registration is swallowed');
+    boot({ protocol: 'http:', serviceWorker: sw });
+    ok(reg.length === 1, 'http (local dev) → no service worker');
+  }
+  // --- coverage burn 2026-12-14 (c): deep-link state, HTTP errors, Nominatim pacing, broken storage, stale-state taps ---
+  const tryClick = b => { try { b.click(); return null; } catch (e) { return e; } };
+  const modeBtn = (a, m) => a.el.modes.querySelectorAll('.modebtn').find(b => b.dataset.m === m);
+  { // shared link in 繁中 with a mode: page, results and messages all follow the link
+    const a = boot({ search: Q + '&mode=bike&lang=zh' });
+    await flush();
+    ok(!a.bootError && a.doc.documentElement.lang === 'zh-Hant' && a.el.langBtn.textContent === 'EN', 'zh link: <html lang="zh-Hant">, toggle offers EN');
+    ok(/mode-bike sel/.test(a.el.modes.innerHTML) && !/mode-drive sel/.test(a.el.modes.innerHTML), 'mode=bike in the link selects bike');
+    ok(a.el.modes.innerHTML.includes('20 分鐘') && a.el.modes.innerHTML.includes('單車'), 'zh link: times and mode names in 繁中');
+    ok(a.el.fare.innerHTML.includes('叫車（估算）') && a.el.fare.innerHTML.includes('CA$11–17'), 'zh link: fare card in 繁中, still drive-based CA$11–17 while bike is shown');
+    ok(a.el.saveHome.kids[0].textContent === 'saveHome-zh', 'zh link: data-zh labels applied at boot');
+    ok(/mode=bike/.test(a.url()) && /lang=zh/.test(a.url()), 'URL keeps mode and lang after planning');
+  }
+  { // coordinates-only link: fields show the coordinates, never blank
+    const a = boot({ search: '?from=51,-114&to=51.1,-114.1' });
+    await flush();
+    ok(a.el.fromQ.value === '51, -114' && a.el.toQ.value === '51.1, -114.1', 'link without names shows coordinates in the fields');
+    ok(a.fetches.filter(f => f.url.includes('routing')).length === 3, 'link without names still plans');
+    ok(a.el.recent.innerHTML.includes('51,-114') && a.el.recent.innerHTML.includes('51.1,-114.1'), 'recent trip without names lists coordinates');
+  }
+  { // OSRM answers HTTP 5xx (not a network error): same "No route", never 0 min
+    const a = boot({ search: Q, respond: u => (u.includes('routed-car') ? { status: 503, body: { message: 'busy' } } : null) });
+    await flush();
+    const m = a.el.modes.innerHTML;
+    ok(/mode-drive[^]*?No route/.test(m) && /class="link retry" data-m="drive"/.test(m) && !/[^\d]0 min/.test(m), 'OSRM 503 → drive "No route" with Retry');
+    ok(a.el.fare.hidden, 'drive route missing → no fare card (never priced from a walk/bike route)');
+    ok(m.includes('1 h') && m.includes('20 min'), 'walk and bike still shown when drive fails');
+  }
+  { // fare follows the drive route only, whatever mode is shown
+    const a = boot({ search: Q });
+    await flush();
+    const before = a.el.fare.innerHTML;
+    modeBtn(a, 'walk').click();
+    ok(a.el.fare.innerHTML === before && !a.el.fare.hidden, 'switching to walk keeps the drive-based fare unchanged');
+  }
+  { // Nominatim usage policy: searches in the app are paced at most one per second
+    const waits = [];
+    const a = boot({ waits, respond: u => (u.includes('nominatim') ? { status: 200, body: [] } : null) });
+    a.el.fromQ.value = 'nowhere'; a.el.fromQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    const nom = a.fetches.filter(f => f.url.includes('nominatim'));
+    ok(nom.length === 2, 'no local match → one local + one worldwide search (got ' + nom.length + ')');
+    ok(waits.length >= 2 && waits[0] === 0 && waits[1] >= 1000, 'second Nominatim call waits ≥1 s after the first (waits ' + waits.join(',') + ')');
+    a.el.toQ.value = 'elsewhere'; a.el.toQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    ok(waits[2] >= 1000, 'a search right after another is held back ≥1 s too (wait ' + waits[2] + ')');
+  }
+  { // Nominatim rate-limit (HTTP 429) is explained, not silent
+    const a = boot({ respond: u => (u.includes('nominatim') ? { status: 429, body: {} } : null) });
+    a.el.fromQ.value = 'Tower'; a.el.fromQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    ok(a.el.fromResults.innerHTML.includes('not answering') && !a.el.fromResults.innerHTML.includes('class="sk"'), 'Nominatim 429 → "not answering", skeleton removed');
+  }
+  { // re-plan with unchanged fields: no new place search, routes fetched again
+    const a = boot({ search: Q });
+    await flush();
+    const n = a.fetches.length;
+    a.el.planForm.dispatch('submit');
+    await flush();
+    const added = a.fetches.slice(n);
+    ok(!added.some(f => f.url.includes('nominatim')) && added.filter(f => f.url.includes('routing')).length === 3, 'Plan again with the same places: no Nominatim call, 3 routes refetched');
+    ok(!a.el.planBtn.disabled, 'plan button released after re-plan');
+  }
+  { // pick list on the destination continues straight to the plan; start already set → no extra search
+    const a = boot({ search: '?from=51,-114&fn=Tower', respond: u => (u.includes('nominatim') ? { status: 200, body: [{ lat: '51.1', lon: '-114.1', name: 'D1' }, { lat: '51.2', lon: '-114.2', name: 'D2' }] } : null) });
+    a.el.toQ.value = 'D'; a.el.toQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    ok((a.el.toResults.innerHTML.match(/class="pick"/g) || []).length === 2, 'destination with several matches → pick list');
+    a.el.toResults.querySelectorAll('.pick')[1].click();
+    await flush();
+    ok(a.el.toQ.value === 'D2' && a.el.toResults.hidden && a.fetches.filter(f => f.url.includes('nominatim')).length === 1, 'destination pick closes the list without another search');
+    ok(a.fetches.filter(f => f.url.includes('routing')).length === 3 && /tn=D2/.test(a.url()), 'destination pick plans and writes the URL');
+  }
+  { // chips: start already chosen → chip fills the destination; typed-but-unsearched start → chip fills the destination
+    const home = JSON.stringify({ lat: 51.1, lon: -114.1, name: 'Home' });
+    const a = boot({ search: '?from=51,-114&fn=Tower', storage: { 'openride-home': home } });
+    a.el.saved.querySelectorAll('.chip')[0].click();
+    await flush();
+    ok(a.el.fromQ.value === 'Tower' && a.el.toQ.value === 'Home' && a.fetches.filter(f => f.url.includes('routing')).length === 3, 'start set → Home chip becomes the destination and plans');
+    const b = boot({ storage: { 'openride-home': home } });
+    b.el.fromQ.value = 'typed start';
+    b.el.saved.querySelectorAll('.chip')[0].click();
+    ok(b.el.fromQ.value === 'typed start' && b.el.toQ.value === 'Home' && b.fetches.length === 0, 'typed start kept; chip fills the destination; nothing routed yet');
+  }
+  { // storage blocked (Safari private mode, quota full): the planner still works end to end
+    const a = boot({ search: Q, storageThrows: true });
+    await flush();
+    ok(!a.bootError, 'boot survives storage that throws on read');
+    ok(a.el.modes.innerHTML.includes('10 min') && !a.el.fare.hidden && !a.el.planBtn.disabled, 'plan completes when storage throws on write');
+    const err = tryClick(a.el.saveFav);
+    ok(!err && a.el.saveFav.kids[0].textContent === 'Saved', 'Save destination with blocked storage does not crash' + (err ? ': ' + err.message : ''));
+  }
+  { // taps after the user starts editing a planned field (st.to cleared by the input handler)
+    const a = boot({ search: Q });
+    await flush();
+    a.el.toQ.value = 'U of'; a.el.toQ.dispatch('input');
+    ok(!/to=/.test(a.url()), 'editing the destination clears it from the URL');
+    const e1 = tryClick(modeBtn(a, 'walk'));
+    known(!e1, 'app.js: after editing the destination, tapping a mode throws (renderFare → rideshareLinks(st.from, null): ' + (e1 && e1.message) + ')');
+    const b = boot({ search: Q });
+    await flush();
+    b.el.toQ.value = 'U of'; b.el.toQ.dispatch('input');
+    const e2 = tryClick(b.el.langBtn);
+    known(!e2 && /lang=zh/.test(b.url()), 'app.js: after editing the destination, the language switch throws before writing lang to the URL (' + (e2 && e2.message) + ')');
+    const c = boot({ search: Q, respond: u => (u.includes('routed-car') ? 'throw' : null) });
+    await flush();
+    c.el.toQ.value = 'U of'; c.el.toQ.dispatch('input');
+    const retry = c.el.modes.querySelectorAll('.retry')[0];
+    const e3 = retry ? tryClick(retry) : new Error('no Retry button');
+    const stuck = /mode-drive[^]*?sk-line/.test(c.el.modes.innerHTML.split('mode-walk')[0]);
+    known(!e3, 'app.js: after editing the destination, Retry throws (routeUrl(mode, from, null): ' + (e3 && e3.message) + ')' + (stuck ? ' and leaves drive stuck on the loading skeleton' : ''));
+  }
+
+  /* ---------- coverage burn 2026-12-14 (d) ---------- */
+  { // rideshare hand-off: awkward place names survive the trip into the Uber link; Lyft gets coordinates only
+    const FN = 'Tom & Jerry\'s "Café" #1', TN = '卡加利塔 <Tower>';
+    const a = boot({ search: '?from=51,-114&fn=' + encodeURIComponent(FN) + '&to=51.1,-114.1&tn=' + encodeURIComponent(TN) });
+    await flush();
+    const hrefs = {}; (a.el.fare.innerHTML.match(/data-p="(\w+)" href="([^"]*)"/g) || []).forEach(s => { const m = /data-p="(\w+)" href="([^"]*)"/.exec(s); hrefs[m[1]] = unesc(m[2]); });
+    ok(!!hrefs.uber && !!hrefs.lyft, 'fare card: both hand-off hrefs are well-formed attributes (quotes in names do not break them)');
+    const u = new URL(hrefs.uber || 'https://x/'), l = new URL(hrefs.lyft || 'https://x/');
+    ok(u.searchParams.get('pickup[nickname]') === FN && u.searchParams.get('dropoff[nickname]') === TN, 'Uber link carries both place names exactly (& " # 中文 < >)');
+    ok(u.searchParams.get('pickup[latitude]') === '51' && u.searchParams.get('dropoff[longitude]') === '-114.1', 'Uber link carries the exact coordinates');
+    ok(l.searchParams.get('destination[latitude]') === '51.1' && !hrefs.lyft.includes('nickname'), 'Lyft link carries coordinates, no place names');
+    ok(!/<Tower>/.test(a.el.fare.innerHTML) && /target="_blank" rel="noopener"/.test(a.el.fare.innerHTML), 'fare card: names never raw HTML; hand-off opens a new tab with rel=noopener');
+  }
+  { // screen readers: each mode button names the mode and whether it is the one on the map, in both languages
+    const a = boot({ search: Q });
+    await flush();
+    const label = (b, m) => unesc(b.el.modes.querySelectorAll('.modebtn').find(x => x.dataset.m === m).getAttribute('aria-label'));
+    ok(label(a, 'drive') === 'Drive, shown on map' && label(a, 'walk') === 'Walk, Show on map', 'mode buttons: aria-label says which mode is on the map (EN)');
+    const pressed = m => a.el.modes.querySelectorAll('.modebtn').find(x => x.dataset.m === m).getAttribute('aria-pressed');
+    ok(pressed('drive') === 'true' && pressed('bike') === 'false', 'mode buttons: aria-pressed true only on the selected mode');
+    a.el.langBtn.click();
+    ok(label(a, 'drive') === '駕駛, 地圖顯示緊' && label(a, 'bike') === '單車, 喺地圖顯示', 'mode buttons: aria-label in 繁中 after the language switch');
+  }
+  { // local search hit → no worldwide request; worldwide fallback failing → "not answering", nothing routed
+    const a = boot({ search: '?from=51,-114&fn=Tower', respond: u => (u.includes('nominatim') ? { status: 200, body: [{ lat: '51.1', lon: '-114.1', name: 'Local' }] } : null) });
+    a.el.toQ.value = 'Local'; a.el.planForm.dispatch('submit');
+    await flush();
+    const nom = a.fetches.filter(f => f.url.includes('nominatim'));
+    ok(nom.length === 1 && /bounded=1/.test(nom[0].url), 'a local match ends the search: one bounded Nominatim call, no worldwide request');
+    ok(a.fetches.filter(f => f.url.includes('routing')).length === 3, 'a local match plans the trip');
+    const b = boot({ search: '?from=51,-114&fn=Tower', respond: u => (u.includes('nominatim') ? (/bounded=0/.test(u) ? { status: 502, body: {} } : { status: 200, body: [] }) : null) });
+    b.el.toQ.value = 'Far away'; b.el.planForm.dispatch('submit');
+    await flush();
+    ok(b.fetches.filter(f => f.url.includes('nominatim')).length === 2 && /not answering/.test(b.el.toResults.innerHTML), 'worldwide fallback failing → "not answering" message');
+    ok(!b.fetches.some(f => f.url.includes('routing')) && !b.el.planBtn.disabled && !/to=/.test(b.url()), 'worldwide fallback failing → nothing routed, button released, no destination in URL');
+  }
+  { // recent trips through the app: re-planning a trip moves it to the top (no duplicate); the list stays capped
+    const trip = (i) => ({ from: { lat: 50 + i / 100, lon: -114, name: 'F' + i }, to: { lat: 51, lon: -113, name: 'T' + i } });
+    const old = []; for (let i = 0; i < 9; i++) old.push(trip(i));
+    old[5] = { from: { lat: 51, lon: -114, name: 'Tower' }, to: { lat: 51.1, lon: -114.1, name: 'U of C' } };
+    const a = boot({ search: Q, storage: { 'openride-recent': JSON.stringify(old) } });
+    await flush();
+    const rec = JSON.parse(a.store['openride-recent']);
+    ok(rec.length === 8, 'recent trips capped at 8 after a plan (got ' + rec.length + ')');
+    ok(rec[0].from.name === 'Tower' && rec.filter(t => t.from.name === 'Tower').length === 1, 'a re-planned trip moves to the top, never listed twice');
+    ok(rec[1].from.name === 'F0' && !rec.some(t => t.from.name === 'F8'), 'older trips keep their order; the oldest drops off');
+    ok((a.el.recent.innerHTML.match(/class="trip"/g) || []).length === 8, 'recent list shows the 8 kept trips');
+  }
+  { // language switch before any plan: no results rendered, URL and empty state in 繁中
+    const a = boot();
+    let err = null; try { a.el.langBtn.click(); } catch (e) { err = e; }
+    ok(!err && /lang=zh/.test(a.url()), 'language switch before planning works and writes lang=zh' + (err ? ': ' + err.message : ''));
+    ok(a.el.out.hidden && a.el.modes.innerHTML === '' && !a.fetches.length, 'language switch before planning: no results shown, nothing fetched');
+    ok(a.el.recent.innerHTML.includes('規劃過') && a.el.langBtn.textContent === 'EN', 'language switch before planning: empty recent list and toggle in 繁中');
+    a.el.langBtn.click();
+    ok(!/lang=/.test(a.url()) && a.el.recent.innerHTML.includes('Trips you plan'), 'switching back to English drops lang from the URL');
+  }
+  { // choosing a mode while routes are still loading: choice sticks, fare still comes from drive
+    const a = boot({ search: Q, respond: u => (u.includes('routing') ? 'hold' : null) });
+    a.el.modes.querySelectorAll('.modebtn').find(b => b.dataset.m === 'bike').click();
+    ok(/mode=bike/.test(a.url()) && /mode-bike sel/.test(a.el.modes.innerHTML) && (a.el.modes.innerHTML.match(/sk-line/g) || []).length === 3, 'mode chosen while loading: selected, all three still on skeletons');
+    a.fetches.forEach(f => { const p = Object.keys(ROUTES).find(k => f.url.includes('/' + k + '/')); f.resolve(200, ROUTES[p]); });
+    await flush();
+    const est = a.P.fareEstimate(5000, 600);
+    ok(/mode-bike sel/.test(a.el.modes.innerHTML) && a.el.fare.innerHTML.includes('CA$' + est.low + '–' + est.high), 'routes arriving keep the chosen mode; fare is the drive estimate');
+    ok(!a.el.planBtn.disabled && /mode=bike/.test(a.url()), 'plan button released; URL keeps mode=bike');
+  }
+
 };
