@@ -68,7 +68,7 @@ function boot(opts) {
   });
   const geo = opts.geo;
   const win = {
-    document: { getElementById: id => el[id] || null, querySelectorAll: sel => ['saveHome', 'saveWork', 'saveFav'].map(id => el[id].kids[0]).filter(k => k.matches(sel)), documentElement: {} },
+    document: { getElementById: id => el[id] || null, querySelectorAll: sel => ['saveHome', 'saveWork', 'saveFav'].map(id => el[id].kids[0]).concat(opts.labels || []).filter(k => k.matches(sel)), documentElement: {} },
     location: { search: opts.search || '', pathname: '/', hash: '', protocol: opts.protocol || 'http:' },
     history: { replaceState: (a, b, u) => urls.push(u) },
     localStorage: opts.storageThrows
@@ -611,5 +611,84 @@ module.exports = async function (ok, known) {
     ok(Object.keys(T.en).sort().join() === Object.keys(T.zh).sort().join(), 'EN and 繁中 message tables have the same keys');
     const used = new Set([...SRC.app.matchAll(/\bt\('(\w+)'\)/g)].map(m => m[1]).concat(['drive', 'walk', 'bike']));
     ok(used.size > 10 && [...used].every(k => T.en[k] && T.zh[k]), 'every message app.js uses is defined in both languages');
+  }
+  // --- coverage burn 2026-12-21 (f): gaps found by mutating app.js and seeing which changes no test noticed ---
+  { // Plan must never submit the form for real (a page reload would drop the typed trip)
+    const a = boot();
+    let stopped = 0;
+    a.el.planForm.dispatch('submit', { preventDefault: () => { stopped++; } });
+    ok(stopped === 1, 'Plan with empty fields does not reload the page');
+    const b = boot({ search: Q });
+    b.el.planForm.dispatch('submit', { preventDefault: () => { stopped++; } });
+    await flush();
+    ok(stopped === 2, 'Plan with both ends set does not reload the page');
+  }
+  { // language switch reaches placeholders and screen-reader labels, and comes back
+    const ph = new El('input', { 'data-en-ph': 'Start', 'data-zh-ph': '起點' });
+    const aria = new El('button', { 'data-en-aria': 'Swap', 'data-zh-aria': '對調' });
+    const a = boot({ labels: [ph, aria] });
+    ok(ph.placeholder === 'Start' && aria.getAttribute('aria-label') === 'Swap', 'placeholders and aria-labels in English at boot');
+    a.el.langBtn.click();
+    ok(ph.placeholder === '起點' && aria.getAttribute('aria-label') === '對調', 'language switch: placeholders and aria-labels in 繁中');
+    a.el.langBtn.click();
+    ok(ph.placeholder === 'Start' && aria.getAttribute('aria-label') === 'Swap' && a.doc.documentElement.lang === 'en', 'switching back restores English');
+  }
+  { // Enter on the destination with the start settled plans the trip
+    const a = boot({ search: '?from=51,-114&fn=Tower', respond: u => (noms(u) ? { status: 200, body: [{ lat: '51.1', lon: '-114.1', name: 'Zoo' }] } : null) });
+    a.el.toQ.value = 'Zoo'; a.el.toQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    ok(count(a, 'routing') === 3 && !a.el.out.hidden, 'Enter on the destination, start already set → all 3 modes routed');
+  }
+  { // picking a start when the destination is already settled: no second place search
+    const a = boot({ search: '?to=51.1,-114.1&tn=Zoo', respond: u => (noms(u) ? { status: 200, body: [{ lat: '51', lon: '-114', name: 'Main A' }, { lat: '51.2', lon: '-114.2', name: 'Main B' }] } : null) });
+    a.el.fromQ.value = 'Main'; a.el.fromQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    a.el.fromResults.querySelectorAll('.pick')[1].click();
+    ok(count(a, 'routing') === 3, 'picked start + settled destination → routed at once, without waiting on a search');
+    await flush();
+    ok(a.fetches.filter(f => noms(f.url)).length === 1 && a.el.fromQ.value === 'Main B', 'picked start + settled destination → destination not searched again');
+    ok(a.el.fromResults.hidden && a.el.fromResults.innerHTML === '', 'pick list closes after the pick');
+  }
+  { // location request options: precise fix, bounded wait, a recent fix may be reused
+    let o = null;
+    const a = boot({ geo: { getCurrentPosition: (y, n, opt) => { o = opt; } } });
+    a.el.locBtn.click();
+    ok(o.enableHighAccuracy === true && o.maximumAge <= 60000, 'location request asks for a precise fix, at most 1 minute old');
+  }
+  { // the selected mode is drawn as soon as it answers, not when the slowest mode does
+    const lines = [];
+    const g = { clearLayers() { lines.length = 0; }, addTo() { return g; } };
+    const m = { setView() { return m; }, fitBounds() {} };
+    let mapOpts = null, tileOpts = null;
+    const L = { map: (id, o) => { mapOpts = o; return m; }, tileLayer: (u, o) => { tileOpts = o; return { addTo() {} }; }, layerGroup: () => g,
+      circleMarker: () => ({ addTo() {} }), polyline: ll => ({ addTo() { lines.push(ll); return this; }, getBounds: () => ll }) };
+    const a = boot({ search: Q, L, respond: u => (/routed-(foot|bike)/.test(u) ? 'hold' : null) });
+    await flush();
+    ok(lines.length === 1, 'drive line on the map while walk and bike are still loading');
+    ok(a.el.modes.innerHTML.includes('10 min') && a.el.planBtn.disabled, 'drive time shown while walk and bike are still loading');
+    ok(mapOpts.attributionControl === true && /openstreetmap\.org\/copyright/.test(tileOpts.attribution), 'map credits OpenStreetMap (required by the tile and data licence)');
+    ok(tileOpts.maxZoom === 19, 'map never asks for tiles past zoom 19 (OpenStreetMap serves none)');
+  }
+  { // Retry sits inside the mode button: its tap must not also reach that button
+    const a = boot({ search: Q, respond: u => (u.includes('routed-bike') ? 'throw' : null) });
+    await flush();
+    let stopped = 0;
+    a.el.modes.querySelector('.retry').dispatch('click', { stopPropagation: () => { stopped++; } });
+    ok(stopped === 1, 'Retry tap does not bubble into choosing the mode');
+    await flush();
+  }
+  { // while a search runs: the skeleton list is visible and the button says busy to screen readers
+    const a = boot({ respond: u => (noms(u) ? 'hold' : null) });
+    a.el.fromResults.hidden = true;
+    a.el.fromQ.value = 'Tower'; a.el.toQ.value = 'Zoo';
+    a.el.planForm.dispatch('submit');
+    ok(a.el.fromResults.hidden === false && a.el.planBtn.getAttribute('aria-busy') === 'true', 'searching: skeleton list visible, Plan button aria-busy');
+  }
+  { // saved-places row: hidden while empty, shown from the first saved place
+    const a = boot({ search: Q });
+    ok(a.el.saved.hidden === true, 'nothing saved → saved-places row hidden');
+    await flush();
+    a.el.saveWork.click();
+    ok(a.el.saved.hidden === false && a.el.saved.innerHTML.includes('c-work'), 'first saved place → row appears');
   }
 };

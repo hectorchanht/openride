@@ -344,6 +344,62 @@ let swTest3 = null;
   ok(new Set(ids).size === ids.length, 'no duplicate element ids in the page');
 }
 
+// --- coverage burn 2026-12-21 (f): gaps found by mutating planner.js / sw.js and seeing which changes no test noticed ---
+{ // rideshare hand-off: every coordinate, exactly (a lost pickup sends the car to the wrong place)
+  const l = P.rideshareLinks(P.place(51.04, -114.06, 'A'), P.place(51.13, -114.01, 'B'));
+  const get = (u, k) => new URL(u).searchParams.get(k);
+  ok(get(l.uber, 'pickup[latitude]') === '51.04' && get(l.uber, 'pickup[longitude]') === '-114.06', 'Uber link: exact pickup lat/lon');
+  ok(get(l.uber, 'dropoff[latitude]') === '51.13' && get(l.uber, 'dropoff[longitude]') === '-114.01', 'Uber link: exact drop-off lat/lon');
+  ok(get(l.lyft, 'pickup[latitude]') === '51.04' && get(l.lyft, 'pickup[longitude]') === '-114.06', 'Lyft link: exact pickup lat/lon');
+  ok(get(l.lyft, 'destination[latitude]') === '51.13' && get(l.lyft, 'destination[longitude]') === '-114.01', 'Lyft link: exact destination lat/lon');
+}
+{ // planner values pinned as numbers, not against the code's own constants
+  ok(P.fareEstimate(0, 0).low === 7.5 && P.fareEstimate(0, 0).high === 11, 'minimum fare is CAD 7.50 (range to 11)');
+  const long = P.fareEstimate(100000, 6000);      // 2.75 + 2.5 + 81 + 30 = 116.25
+  ok(long.low === 104 && long.high === 157, 'fare 100 km / 100 min = CAD 104–157 (got ' + long.low + '–' + long.high + ')');
+  ok(P.fmtDistance(9449) === '9.4 km' && P.fmtDistance(499400) === '499 km', 'long distances use 1000 m per km');
+  const q = new URL(P.searchUrl('x', 'en')).searchParams;
+  ok(q.get('viewbox') === '-114.32,51.21,-113.86,50.84', 'default search box is Calgary, all four edges');
+  ok(q.get('limit') === '6' && q.get('addressdetails') === '0', 'place search asks for at most 6 results, no address breakdown');
+  ok(!P.validPlace({ lat: 90.5, lon: 0 }) && !P.validPlace({ lat: -90.5, lon: 0 }), 'latitude past the pole refused');
+  ok(P.stateFromQuery('?to=51,-114&tn=' + 'n'.repeat(200)).to.name.length === 120, 'query: destination label capped at 120');
+  ok(P.stateToQuery({ from: null, to: null, lang: 'en' }) === '', 'state without a mode never writes mode=undefined');
+  ok(P.stateToQuery({ from: null, to: { lat: 999, lon: 0, name: 'bad' }, mode: 'drive', lang: 'en' }) === '', 'state → query never writes an invalid destination');
+  const zero = P.parseRoute({ code: 'Ok', routes: [{ distance: 0, duration: 0, geometry: { coordinates: [] } }] });
+  ok(zero && zero.distance === 0 && zero.duration === 0, 'same start and destination is a 0 m route, not "No route"');
+  const a = P.place(1, 1, 'a'), b = P.place(2, 2, 'b');
+  ok(P.addRecent([{ to: a }], a, b).length === 1, 'recent trips: stored entry without a start dropped');
+}
+let swTest4 = null;
+{ // service worker offline matching with real cache rules (query string counts unless ignoreSearch), and body copies
+  const vm = require('vm');
+  const handlers = {}, puts = [], cached = { 'https://openride.dawnstudio.app/': 'home', 'https://openride.dawnstudio.app/index.html': 'index' };
+  let online = false;
+  const caches = {
+    open: async () => ({ put: async (r, res) => { puts.push(res); } }),
+    match: async (r, o) => {
+      const u = new URL(typeof r === 'string' ? r : r.url, 'https://openride.dawnstudio.app');
+      if (o && o.ignoreSearch) u.search = '';
+      return cached[u.href];
+    }
+  };
+  const self = { location: { origin: 'https://openride.dawnstudio.app' }, addEventListener: (n, f) => { handlers[n] = f; } };
+  const net = async () => { if (!online) throw new Error('offline'); return { ok: true, copy: false, clone: () => ({ ok: true, copy: true }) }; };
+  vm.runInContext(sw, vm.createContext({ self, caches, fetch: net, URL }));
+  const fire = url => { let p = null; handlers.fetch({ request: { url, method: 'GET' }, respondWith: x => { p = x; } }); return p; };
+  swTest4 = (async () => {
+    ok(await fire('https://openride.dawnstudio.app/index.html?from=51,-114&to=51.1,-114.1') === 'index', 'sw offline: a shared link matches its page whatever the query');
+    ok(await fire('https://openride.dawnstudio.app/not-cached') === 'home', 'sw offline: an unknown page opens the app, not a browser error');
+    online = true;
+    for (const u of ['https://openride.dawnstudio.app/app.js', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js']) {
+      puts.length = 0;
+      const res = await fire(u);
+      await new Promise(r => setImmediate(r));
+      ok(res.copy === false && puts.length === 1 && puts[0] && puts[0].copy === true, 'sw caches a copy and hands the page the original (a body reads once): ' + u);
+    }
+  })().catch(e => ok(false, 'sw harness (f): ' + e.message));
+}
+
 // --- deployed == in GitHub ----------------------------------------------------
 const LIVE_FILES = ['index.html', 'og.png', 'favicon.svg', 'app.js', 'planner.js', 'sw.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png'];
@@ -557,6 +613,7 @@ const appTest = require('./test-app.js')(ok, known).catch(e => ok(false, 'app ha
   await swTest;
   await swTest2;
   await swTest3;
+  await swTest4;
   await appTest;
   await analyticsTest;
   if (process.argv.includes('--live')) await live();
