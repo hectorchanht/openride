@@ -312,6 +312,38 @@ let swTest2 = null;
   })().catch(e => ok(false, 'sw harness (c): ' + e.message));
 }
 
+// --- coverage burn 2026-12-21 (e): service worker lifecycle + offline misses; form buttons -------
+let swTest3 = null;
+{
+  const vm = require('vm');
+  const loadSw = o => {
+    const handlers = {}, calls = [];
+    const caches = { open: async () => ({ addAll: async () => { if (o.addAllFails) throw new Error('404 in shell'); }, put: async () => {} }), match: async () => null, keys: async () => ['openride-shell-v1'], delete: async k => calls.push('delete ' + k) };
+    const self = { location: { origin: 'https://openride.dawnstudio.app' }, addEventListener: (n, f) => { handlers[n] = f; }, skipWaiting: async () => { calls.push('skipWaiting'); }, clients: { claim: async () => { calls.push('claim'); } } };
+    vm.runInContext(sw, vm.createContext({ self, caches, fetch: async () => { throw new Error('offline'); }, URL }));
+    const run = n => { let w = null; handlers[n]({ waitUntil: x => { w = x; } }); return w; };
+    const fire = url => { let p = null; handlers.fetch({ request: { url, method: 'GET' }, respondWith: x => { p = x; } }); return p; };
+    return { calls, run, fire };
+  };
+  swTest3 = (async () => {
+    const good = loadSw({});
+    await good.run('install'); await good.run('activate');
+    ok(good.calls.join() === 'skipWaiting,claim', 'sw update takes over at once and keeps the current cache (got ' + good.calls.join() + ')');
+    const bad = loadSw({ addAllFails: true });
+    const err = await bad.run('install').then(() => null, e => e);
+    ok(!!err && !bad.calls.includes('skipWaiting'), 'sw install fails when a shell file is missing: the old worker stays in charge');
+    const miss = await good.fire('https://unpkg.com/leaflet@1.9.4/dist/leaflet.js').then(() => null, e => e);
+    ok(!!miss, 'sw: Leaflet neither cached nor reachable → load error (the page then says the map is off), never a fake answer');
+  })().catch(e => ok(false, 'sw harness (e): ' + e.message));
+}
+{ // a <button> without type inside a form submits it: only Plan may
+  const form = (/<form id="planForm"[\s\S]*?<\/form>/.exec(html) || [''])[0];
+  const btns = form.match(/<button\b[^>]*>/g) || [];
+  ok(btns.length >= 3 && btns.filter(b => !/type="button"/.test(b)).length === 1 && /type="submit"[^>]*id="planBtn"/.test(form), 'plan form: only the Plan button submits (locate and swap do not)');
+  const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+  ok(new Set(ids).size === ids.length, 'no duplicate element ids in the page');
+}
+
 // --- deployed == in GitHub ----------------------------------------------------
 const LIVE_FILES = ['index.html', 'og.png', 'favicon.svg', 'app.js', 'planner.js', 'sw.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png'];
@@ -524,6 +556,7 @@ const appTest = require('./test-app.js')(ok, known).catch(e => ok(false, 'app ha
 (async () => {
   await swTest;
   await swTest2;
+  await swTest3;
   await appTest;
   await analyticsTest;
   if (process.argv.includes('--live')) await live();

@@ -512,4 +512,104 @@ module.exports = async function (ok, known) {
     ok(!a.el.planBtn.disabled && /mode=bike/.test(a.url()), 'plan button released; URL keeps mode=bike');
   }
 
+  /* ---------- coverage burn 2026-12-21 (e): stale answers, edits mid-routing, unnamed places, retry → fare, wording parity ---------- */
+  const count = (a, s) => a.fetches.filter(f => f.url.includes(s)).length;
+  const noms = u => u.includes('nominatim');
+  { // a slow place search must not overwrite what the user typed since
+    const a = boot({ respond: u => (noms(u) ? 'hold' : null) });
+    a.el.fromQ.value = 'Tower'; a.el.fromQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    a.el.fromQ.value = 'Airport'; a.el.fromQ.dispatch('input');
+    a.fetches[0].resolve(200, [{ lat: '51.04', lon: '-114.06', name: 'Tower' }]);
+    await flush();
+    known(a.el.fromQ.value === 'Airport', 'app.js search(): a late answer for an old query overwrites newer typing (typed "Airport", field became "' + a.el.fromQ.value + '")');
+  }
+  { // editing an end while its routes are loading: nothing half-planned is saved, the button comes back
+    const a = boot({ search: Q, respond: u => (u.includes('routing') ? 'hold' : null) });
+    a.el.toQ.value = 'U of'; a.el.toQ.dispatch('input');
+    a.fetches.forEach(f => f.resolve(200, osrm(5000, 600)));
+    await flush();
+    ok(!('openride-recent' in a.store) && !a.tracks.some(t => t[0] === 'plan_route'), 'end edited while routing: the abandoned trip is not saved or tracked');
+    ok(!a.el.planBtn.disabled && a.el.fare.hidden, 'end edited while routing: plan button released, no fare shown');
+    known(a.el.out.hidden || !a.el.modes.innerHTML.includes('sk-line'), 'app.js routeMode(): editing an end while routing leaves the results on loading skeletons for good (answers dropped, nothing re-rendered)');
+  }
+  { // places without a name (coordinates-only link): Plan again needs no place search
+    const a = boot({ search: '?from=51,-114&to=51.1,-114.1', respond: u => (noms(u) ? { status: 200, body: [] } : null) });
+    await flush();
+    a.el.planForm.dispatch('submit');
+    await flush();
+    known(count(a, 'nominatim') === 0 && count(a, 'routing') === 6, 'app.js search(): Plan on a coordinates-only link geocodes the text "51, -114" instead of using the known point (' + count(a, 'nominatim') + ' Nominatim calls, ' + (count(a, 'routing') - 3) + ' routes)');
+    const trip = { from: { lat: 51, lon: -114, name: '' }, to: { lat: 51.1, lon: -114.1, name: '' } };
+    const b = boot({ storage: { 'openride-recent': JSON.stringify([trip]) } });
+    b.el.recent.querySelector('.trip').click();
+    await flush();
+    known(b.el.fromQ.value !== '' && b.el.toQ.value !== '', 'app.js setPlace(): tapping a recent trip without names plans it but leaves both fields blank (Plan then says "Set a start and a destination first.")');
+  }
+  { // Save tapped twice while "Saved" is showing
+    const a = boot({ search: Q });
+    await flush();
+    a.el.saveFav.click(); a.el.saveFav.click();
+    await flush();
+    known(a.el.saveFav.kids[0].textContent === 'saveFav', 'app.js saveAs(): a second tap within 1.4 s leaves the button reading "Saved" for good (got "' + a.el.saveFav.kids[0].textContent + '")');
+  }
+  { // Retry on drive brings the fare and hand-off back; a second failure offers Retry again
+    let down = true;
+    const a = boot({ search: Q, respond: u => (u.includes('routed-car') && down ? { status: 503, body: {} } : null) });
+    await flush();
+    a.el.modes.querySelector('.retry').click();
+    ok(/sk-line/.test(a.el.modes.innerHTML) && !/class="link retry"/.test(a.el.modes.innerHTML), 'Retry shows a skeleton in place of "No route"');
+    await flush();
+    ok(a.el.modes.innerHTML.includes('No route') && a.el.fare.hidden, 'Retry failing again: "No route" with Retry, still no fare');
+    down = false;
+    a.el.modes.querySelector('.retry').click();
+    await flush();
+    ok(!a.el.fare.hidden && a.el.fare.innerHTML.includes('CA$11–17') && !a.el.saveRow.hidden, 'Retry on drive succeeding brings back the fare, hand-off links and save row');
+  }
+  { // a new trip whose drive route fails must not keep the previous trip's fare
+    let down = false;
+    const a = boot({ search: Q, respond: u => (u.includes('routed-car') && down ? { status: 503, body: {} } : null) });
+    await flush();
+    ok(!a.el.fare.hidden, 'first trip shows a fare');
+    down = true; a.el.swapBtn.click();
+    ok(a.el.fare.hidden, 'a new plan hides the old fare at once');
+    await flush();
+    ok(a.el.fare.hidden, 'new trip without a drive route never shows the old fare');
+  }
+  { // route server answers 200 with "NoRoute" (e.g. across an ocean) or an unreadable body
+    const a = boot({ search: Q, respond: u => (u.includes('routed-foot') ? { status: 200, body: { code: 'NoRoute', routes: [] } } : u.includes('routed-bike') ? { status: 200, body: null } : null) });
+    await flush();
+    ok((a.el.modes.innerHTML.match(/No route/g) || []).length === 2 && a.el.modes.innerHTML.includes('10 min'), 'OSRM 200 with NoRoute / empty body → "No route" for that mode only');
+  }
+  { // Enter on the destination with no start yet: place settled, nothing routed; other keys do nothing
+    const a = boot({ respond: u => (noms(u) ? { status: 200, body: [{ lat: '51.1', lon: '-114.1', name: 'Dest' }] } : null) });
+    a.el.toQ.value = 'Dest'; a.el.toQ.dispatch('keydown', { key: 't' });
+    await flush();
+    ok(a.fetches.length === 0, 'typing never searches (no per-keystroke Nominatim calls)');
+    let prevented = false;
+    a.el.toQ.dispatch('keydown', { key: 'Enter', preventDefault() { prevented = true; } });
+    await flush();
+    ok(prevented && /to=51\.1/.test(a.url()) && count(a, 'routing') === 0 && a.el.out.hidden, 'Enter on the destination alone settles it without submitting or routing');
+    a.el.fromQ.value = '   '; a.el.planForm.dispatch('submit');
+    ok(a.el.planMsg.textContent === 'Set a start and a destination first.' && a.fetches.length === 1, 'a start of only spaces counts as empty');
+  }
+  { // messages follow the language: 繁中 errors, search language, location name
+    let ask = null;
+    const a = boot({ search: '?lang=zh', geo: { getCurrentPosition: (y, n, o) => { ask = { y, n, o }; } }, respond: u => (noms(u) ? { status: 200, body: [] } : null) });
+    a.el.planForm.dispatch('submit');
+    ok(a.el.planMsg.textContent.includes('請先設定'), 'empty plan message in 繁中');
+    a.el.toQ.value = 'xyz'; a.el.toQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    ok(a.el.toResults.innerHTML.includes('搵唔到「xyz」') && a.fetches.every(f => /accept-language=zh-Hant/.test(f.url)), 'no-match message and Nominatim language in 繁中');
+    a.el.locBtn.click();
+    ok(ask.o.timeout > 0 && ask.o.timeout <= 30000, 'location request has a timeout (the busy button always comes back)');
+    ask.y({ coords: { latitude: 51, longitude: -114 } });
+    ok(a.el.fromQ.value === '我的位置' && count(a, 'routing') === 0, 'location fix named in 繁中; no destination → nothing routed');
+  }
+  { // every message exists in both languages (a missing key would print "undefined")
+    const src = (/var T = (\{[\s\S]*?\n {2}\});/.exec(SRC.app) || [])[1];
+    const T = vm.runInNewContext('(' + src + ')');
+    ok(Object.keys(T.en).sort().join() === Object.keys(T.zh).sort().join(), 'EN and 繁中 message tables have the same keys');
+    const used = new Set([...SRC.app.matchAll(/\bt\('(\w+)'\)/g)].map(m => m[1]).concat(['drive', 'walk', 'bike']));
+    ok(used.size > 10 && [...used].every(k => T.en[k] && T.zh[k]), 'every message app.js uses is defined in both languages');
+  }
 };
