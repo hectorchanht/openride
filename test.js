@@ -163,17 +163,20 @@ ok(/DA\.setOptOut/.test(html), 'analytics opt-out wired in the footer');
   ok(!/\b(lat|lon|name|from|to|detail|q)\s*:/.test(m[2]), 'analytics event ' + m[1] + ' sends no place or coordinates'));
 
 // --- status never drifts: pill, STATUS section and README agree ----------------
-const pill = /<span class="status" data-en="([^"]*)"/.exec(html);
+const pill = /<span class="status" data-en="([^"]*)" data-zh="([^"]*)"/.exec(html);
 ok(!!pill, 'status pill present');
 const statusPara = /<h2 data-en="STATUS"[^>]*>STATUS<\/h2>\s*<p data-en="([^"]*)"/.exec(html);
 ok(!!statusPara, 'STATUS paragraph present');
 if (pill && statusPara) {
   const pillDate = (/\d{4}-\d{2}-\d{2}/.exec(pill[1]) || [])[0];
   ok(!!pillDate && statusPara[1].includes(pillDate), 'STATUS paragraph carries the pill date ' + pillDate);
-  const readme = read('README.md').toString('utf8');
-  const rStatus = (/^Status: (.*)$/m.exec(readme) || [])[1] || '';
-  ok(rStatus.startsWith(unesc(pill[1]).replace(/^Status: /, '')), 'README Status line starts with the page pill: "' + rStatus + '"');
-  ok(readme.includes('Live: ' + LIVE), 'README names the live URL');
+  // README.md is Traditional Chinese (the default a visitor sees), README.en.md English: each follows its own pill text.
+  [['README.md', '狀態：', pill[2], '線上：'], ['README.en.md', 'Status: ', pill[1], 'Live: ']].forEach(([file, label, text, live]) => {
+    const readme = read(file).toString('utf8');
+    const line = readme.split('\n').find(l => l.startsWith(label)) || '';
+    ok(unesc(text).startsWith(label) && line.startsWith(unesc(text)), file + ' status line starts with the page pill: "' + line + '"');
+    ok(readme.includes(live + LIVE), file + ' names the live URL');
+  });
 }
 
 // --- push to deploy: the workflow keeps the gate order and never hides drift ----------

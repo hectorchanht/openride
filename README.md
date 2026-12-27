@@ -1,56 +1,58 @@
 # OpenRide
 
-Every journey begins with a plan.
+**[繁體中文](README.md) | [English](README.en.md)**
 
-Live: https://openride.dawnstudio.app/
+每段旅程，始於計劃。
 
-Status: Planner v1 live 2026-12-06 · installable app (PWA) — the public home is now the standalone OpenRide app; Phase 2 (GTFS transit, live rideshare prices, trip sharing) not started.
+線上：https://openride.dawnstudio.app/
 
-Source: OpenRide brief in Dawn's records (2026-11-19). v1 scope: the journey-planning layer, not dispatch;
-free open data only; Calgary-first, global by construction; one mobile-first PWA, one repo.
+狀態：規劃器 v1 2026-12-06 公開上線 · 可安裝 app（PWA） — 公開主頁現為獨立的 OpenRide app；Phase 2（GTFS 公共交通、即時 rideshare 價格、分享行程）尚未開始。
 
-## What it does
-- Place search (OpenStreetMap Nominatim) — on Enter / Plan only, ≤1 request a second, biased to Calgary.
-- Drive / walk / bike routes side by side, time and distance (OSRM on the FOSSGIS servers, `routing.openstreetmap.de`).
-- Rideshare fare estimate — a formula (`FARE` in `planner.js`), shown as a CAD range and labelled as an estimate,
-  with one tap out to Uber / Lyft. Never shown as a quote.
-- Home / Work / saved places and recent trips — stored on the device only (`localStorage`), one tap to re-plan.
-- URL = state: `?from=lat,lon&fn=label&to=lat,lon&tn=label&mode=walk&lang=zh` — share a plan by sharing the link.
-- Installable (manifest + service worker); the app shell opens offline, live data never comes from cache.
-- Dawn Analytics (fleet PostHog module, anonymous, opt-out in the footer). Events carry no place names or coordinates.
+來源：Dawn 紀錄中的 OpenRide brief（2026-11-19）。v1 範圍：旅程規劃層，不涉派車；
+只用免費開放資料；以 Calgary 為先，結構上全球通用；一個 mobile-first PWA，一個 repo。
 
-No API keys, no per-call cost, no account.
+## 功能
+- 地點搜尋（OpenStreetMap Nominatim）— 只在按 Enter／Plan 時觸發，每秒最多 1 個請求，偏向 Calgary。
+- 駕車／步行／單車路線並列，附時間及距離（FOSSGIS 伺服器上的 OSRM，`routing.openstreetmap.de`）。
+- Rideshare 車費估算 — 以公式計算（`planner.js` 內的 `FARE`），以 CAD 範圍顯示並標明為估算，
+  按一下即可轉到 Uber / Lyft。絕不以報價形式顯示。
+- 住家／公司／已儲存地點及最近行程 — 只存於裝置（`localStorage`），按一下即可重新規劃。
+- URL = 狀態：`?from=lat,lon&fn=label&to=lat,lon&tn=label&mode=walk&lang=zh` — 分享連結即分享計劃。
+- 可安裝（manifest + service worker）；app shell 可離線開啟，即時資料絕不取自 cache。
+- Dawn Analytics（fleet 共用的 PostHog module，匿名，可在頁尾 opt out）。事件不含地點名稱或座標。
 
-## Files
-- `index.html` — the app page + founding record (END GOAL / ROADMAP / STATUS), EN / 繁中.
-- `planner.js` — planner core, pure logic (fare, URL state, Nominatim/OSRM URLs + parsers, recents). Runs in the page and in Node.
-- `app.js` — DOM layer: fields, search, routing, map (Leaflet 1.9.4 from unpkg, SRI-pinned), saved places, language.
-- `sw.js`, `manifest.webmanifest`, `icons/` — the installable app.
-- `test.js` — seam tests.
+不需 API key，沒有逐次呼叫的費用，不需帳戶。
 
-## Tests
-- `node test.js` — run by CI on every push; must pass before any deploy. Covers the planner core (fare floor and range,
-  URL state round trip and rejection of bad values, Nominatim/OSRM URLs and parsers, throttle, deep links, recents),
-  the PWA (manifest, real icon sizes, every service-worker shell file exists, no live data cached), page wiring
-  (every element `app.js` touches exists, script order, SRI), analytics (fleet module, no places sent),
-  the media card, END GOAL / ROADMAP / STATUS in EN + 繁中, and the status never drifts: the page's status pill,
-  its STATUS paragraph and this README's Status line must agree.
-- `node test.js --live` — after deploy: https://openride.dawnstudio.app/ serves exactly this repo's files
-  (deployed == in GitHub), and Nominatim + OSRM (drive / walk / bike) answer with CORS open.
+## 檔案
+- `index.html` — app 頁面 + 創立紀錄（END GOAL / ROADMAP / STATUS），EN / 繁中。
+- `planner.js` — planner 核心，純邏輯（車費、URL 狀態、Nominatim/OSRM 的 URL + parser、最近行程）。在頁面及 Node 均可執行。
+- `app.js` — DOM 層：欄位、搜尋、路線、地圖（Leaflet 1.9.4，取自 unpkg，以 SRI 固定）、已儲存地點、語言。
+- `sw.js`、`manifest.webmanifest`、`icons/` — 可安裝的 app。
+- `test.js` — seam test。
 
-When work lands, update the status pill, the STATUS paragraph and the Status line above in the same commit.
+## 測試
+- `node test.js` — CI 於每次 push 執行；任何 deploy 之前必須通過。涵蓋 planner 核心（車費下限及範圍、
+  URL 狀態來回轉換及拒絕錯誤值、Nominatim/OSRM 的 URL 及 parser、throttle、deep link、最近行程）、
+  PWA（manifest、圖示真實尺寸、service worker 的每個 shell 檔案均存在、沒有快取即時資料）、頁面接線
+  （`app.js` 觸及的每個元素均存在、script 次序、SRI）、analytics（fleet module、不傳送地點）、
+  media card、EN + 繁中的 END GOAL / ROADMAP / STATUS，以及狀態絕不漂移：頁面的 status pill、
+  其 STATUS 段落與兩份 README 的狀態行（README.md 對中文 pill，README.en.md 對英文 pill）必須一致。
+- `node test.js --live` — deploy 之後執行：https://openride.dawnstudio.app/ 所提供的正是本 repo 的檔案
+  （已 deploy == 在 GitHub），且 Nominatim + OSRM（駕車／步行／單車）均有回應並開放 CORS。
+
+工作完成時，須在同一個 commit 內更新 status pill、STATUS 段落及兩份 README 的狀態行。
 
 ## Deploy
-Cloudflare Pages serves https://openride.dawnstudio.app/ (no build step; the repo root is served as-is).
-Push to deploy is `.github/workflows/deploy.yml`: on every push it runs `node test.js` (gate) →
-`wrangler pages deploy . --branch <branch>` → on `main`, `node test.js --live` (retried 10 × 30 s). `main` = production;
-any other branch = a Pages preview, never production. A daily run deploys nothing and only checks that production still
-serves `main`, so drift turns the run red. `node test.js` asserts this gate order and that no step may fail quietly.
+https://openride.dawnstudio.app/ 由 Cloudflare Pages 提供（沒有 build 步驟；repo root 原樣提供）。
+Push 即 deploy 由 `.github/workflows/deploy.yml` 負責：每次 push 執行 `node test.js`（gate）→
+`wrangler pages deploy . --branch <branch>` → 在 `main` 上再執行 `node test.js --live`（重試 10 × 30 秒）。`main` = production；
+其他 branch = Pages preview，絕非 production。每日一次的執行不會 deploy，只檢查 production 是否仍在
+提供 `main`，因此一有漂移該次執行即轉紅。`node test.js` 會斷言此 gate 次序，以及沒有任何步驟可以靜默失敗。
 
-The workflow deploys only once the repo has the secrets `CLOUDFLARE_API_TOKEN` (Cloudflare Pages: Edit) and
-`CLOUDFLARE_ACCOUNT_ID` from Hector's Cloudflare account (optional repo variable `PAGES_PROJECT`, default `openride`).
-Until then nothing is deployed, the `--live` step stays red, and the live site stays on `0a9a2ac` (found 2026-12-10:
-live index.html MD5 `525159c53fecab39d4c6cf694e37ab1c` = the founding page). Connecting the repo in the Pages dashboard
-(production branch `main`, no build command, output dir `/`) also works; the `--live` step then checks that deploy.
-If `--live` fails, the deploy is not done.
-When a service-worker shell file changes, bump `VERSION` in `sw.js`.
+本 repo 須先具備來自 Hector 的 Cloudflare 帳戶的 secret `CLOUDFLARE_API_TOKEN`（Cloudflare Pages: Edit）及
+`CLOUDFLARE_ACCOUNT_ID`，workflow 才會 deploy（可選的 repo variable `PAGES_PROJECT`，預設 `openride`）。
+在此之前不會 deploy 任何內容，`--live` 步驟維持紅色，線上網站停留在 `0a9a2ac`（2026-12-10 發現：
+線上 index.html 的 MD5 `525159c53fecab39d4c6cf694e37ab1c` = 創立頁面）。在 Pages dashboard 連接本 repo
+（production branch `main`，沒有 build command，output dir `/`）同樣可行；屆時由 `--live` 步驟檢查該次 deploy。
+若 `--live` 失敗，deploy 即未完成。
+Service worker 的 shell 檔案有改動時，須遞增 `sw.js` 內的 `VERSION`。
