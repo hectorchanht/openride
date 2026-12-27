@@ -113,6 +113,27 @@ man.icons.filter(i => i.type === 'image/png').forEach(i => {
 ok(man.icons.some(i => i.purpose === 'maskable') && man.icons.some(i => i.sizes === '512x512') && man.icons.some(i => i.sizes === '192x192'), 'manifest has 192, 512 and maskable icons');
 ok(html.includes('rel="manifest" href="/manifest.webmanifest"') && html.includes('rel="apple-touch-icon" href="/icons/apple-touch-icon.png"'), 'page links manifest + apple touch icon');
 ok(pngSize('icons/apple-touch-icon.png').join('x') === '180x180', 'apple-touch-icon is 180x180');
+{ // app icons: one field colour to every edge (conv-686), nothing clear for a launcher to fill in
+  const zlib = require('zlib');
+  const edgeColours = f => { // colours along the border of an opaque 8-bit RGB PNG, null when it has alpha
+    const b = read(f), w = b.readUInt32BE(16), h = b.readUInt32BE(20), idat = [], row = w * 3;
+    if (b[24] !== 8 || b[25] !== 2) return null;
+    for (let o = 8; o < b.length; o += b.readUInt32BE(o) + 12) if (b.toString('latin1', o + 4, o + 8) === 'IDAT') idat.push(b.subarray(o + 8, o + 8 + b.readUInt32BE(o)));
+    const raw = zlib.inflateSync(Buffer.concat(idat)), px = Buffer.alloc(row * h), seen = new Set();
+    for (let y = 0; y < h; y++) for (let x = 0; x < row; x++) { // undo the PNG row filters
+      const l = x >= 3 ? px[y * row + x - 3] : 0, u = y ? px[(y - 1) * row + x] : 0, c = x >= 3 && y ? px[(y - 1) * row + x - 3] : 0;
+      const p = l + u - c, pl = Math.abs(p - l), pu = Math.abs(p - u), pc = Math.abs(p - c);
+      px[y * row + x] = raw[y * (row + 1) + 1 + x] + [0, l, u, (l + u) >> 1, pl <= pu && pl <= pc ? l : pu <= pc ? u : c][raw[y * (row + 1)]];
+    }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (!x || !y || x === w - 1 || y === h - 1) seen.add(px.toString('hex', (y * w + x) * 3, (y * w + x) * 3 + 3));
+    return [...seen].join();
+  };
+  ['icons/apple-touch-icon.png', ...man.icons.filter(i => i.type === 'image/png').map(i => i.src.slice(1))].forEach(f => {
+    const e = edgeColours(f);
+    ok(e === '0b0b10', f + ' has the field #0b0b10 along every edge, no alpha (got ' + (e === null ? 'an alpha channel' : e) + ')');
+  });
+  ok(/<rect width="64" height="64" fill="#0b0b10"\/>/.test(read('favicon.svg').toString('utf8')), 'favicon.svg (a manifest icon): the field fills the square, no rounded corners');
+}
 const sw = read('sw.js').toString('utf8');
 const shell = JSON.parse((/var SHELL = (\[[^\]]*\])/.exec(sw) || [])[1].replace(/'/g, '"'));
 shell.forEach(u => ok(u === '/' || fs.existsSync(path.join(__dirname, u)), 'service-worker shell file exists: ' + u));
@@ -257,7 +278,7 @@ let swTest = Promise.resolve();
   const caches = {
     open: async () => ({ addAll: async l => l.forEach(u => cache.set(u, 'shell:' + u)), put: (r, res) => put.push(r.url) }),
     match: async (r) => cache.get(typeof r === 'string' ? r : new URL(r.url).pathname) || null,
-    keys: async () => ['openride-shell-v0', 'openride-shell-v1'], delete: async k => { put.push('deleted:' + k); }
+    keys: async () => ['openride-shell-v1', 'openride-shell-v2'], delete: async k => { put.push('deleted:' + k); }
   };
   let online = true;
   const fakeFetch = async req => { if (!online) throw new Error('offline'); return { ok: true, url: req.url, clone() { return this; } }; };
@@ -268,7 +289,7 @@ let swTest = Promise.resolve();
     let w = null; handlers.install({ waitUntil: x => { w = x; } }); await w;
     ok(cache.has('/app.js') && cache.has('/'), 'sw install caches the app shell');
     handlers.activate({ waitUntil: x => { w = x; } }); await w;
-    ok(put.includes('deleted:openride-shell-v0') && !put.includes('deleted:openride-shell-v1'), 'sw activate deletes only old shell caches');
+    ok(put.includes('deleted:openride-shell-v1') && !put.includes('deleted:openride-shell-v2'), 'sw activate deletes only old shell caches');
     ok(fire('https://nominatim.openstreetmap.org/search?q=x') === null && fire('https://routing.openstreetmap.de/routed-car/x') === null && fire('https://tile.openstreetmap.org/1/1/1.png') === null, 'sw: places, routes and tiles never answered from cache');
     ok(fire('https://openride.dawnstudio.app/app.js', 'POST') === null, 'sw ignores non-GET');
     const res = await fire('https://openride.dawnstudio.app/app.js');

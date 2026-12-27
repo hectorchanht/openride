@@ -1,7 +1,7 @@
 /* OpenRide service worker — the app shell works offline; live data never comes from cache.
  * Bump VERSION whenever a shell file changes (test.js checks every SHELL file exists). */
 'use strict';
-var VERSION = 'openride-shell-v1';
+var VERSION = 'openride-shell-v2';
 var SHELL = ['/', '/index.html', '/app.js', '/planner.js', '/manifest.webmanifest', '/favicon.svg', '/icons/icon-192.png', '/icons/icon-512.png'];
 var CDN = 'https://unpkg.com/leaflet@1.9.4/';
 
