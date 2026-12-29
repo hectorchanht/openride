@@ -691,4 +691,59 @@ module.exports = async function (ok, known) {
     a.el.saveWork.click();
     ok(a.el.saved.hidden === false && a.el.saved.innerHTML.includes('c-work'), 'first saved place → row appears');
   }
+  // --- coverage burn 2026-12-28 (g): shared-link names as HTML, a second trip after a first, map fit while loading, small promises ---
+  { // a shared link is written by someone else: its place names must reach every list as text, never as HTML
+    const evil = '<img src=x onerror=alert(1)>';
+    const a = boot({ search: '?from=51,-114&fn=' + encodeURIComponent(evil) + '&to=51.1,-114.1&tn=' + encodeURIComponent(evil) });
+    await flush();
+    a.el.saveFav.click();
+    ok(a.el.recent.innerHTML.split('&lt;img src=x').length === 3 && !a.el.recent.innerHTML.includes('<img'), 'shared-link names are escaped in recent trips (both ends)');
+    ok(a.el.saved.innerHTML.includes('&lt;img src=x') && !a.el.saved.innerHTML.includes('<img'), 'shared-link name is escaped in the saved-place chip');
+    ok(!a.el.fare.innerHTML.includes('<img') && !a.el.modes.innerHTML.includes('<img'), 'shared-link names never reach the fare card or modes as HTML');
+    a.el.saved.querySelector('.c-fav').click();
+    ok(a.el.toQ.value === evil, 'the saved chip still gives the real name back');
+  }
+  { // a second trip while the first is on screen: old times and the old fare go away at once
+    let hold = false;
+    const trip = { from: { lat: 50, lon: -113, name: 'C' }, to: { lat: 50.1, lon: -113.1, name: 'D' } };
+    const a = boot({ search: Q, storage: { 'openride-recent': JSON.stringify([trip]) }, respond: u => (hold && u.includes('routing') ? 'hold' : null) });
+    await flush();
+    ok(a.el.modes.innerHTML.includes('10 min') && !a.el.fare.hidden, 'first trip on screen');
+    a.el.planMsg.textContent = 'Set a start and a destination first.';
+    let scrolled = 0; a.el.plan.scrollIntoView = () => { scrolled++; };
+    const html = []; const set = Object.getOwnPropertyDescriptor(El.prototype, 'innerHTML').set;
+    Object.defineProperty(a.el.modes, 'innerHTML', { get() { return this._html; }, set(h) { html.push(h); set.call(this, h); } });
+    hold = true;
+    a.el.recent.querySelectorAll('.trip').find(b => b.dataset.i === '1').click();
+    ok(html.length > 0 && html.every(h => !/\d min|km</.test(h)), 'new trip: no mode ever shows the previous trip\'s time while loading');
+    ok(a.el.fare.hidden, 'new trip: the previous fare is hidden while loading');
+    ok(a.el.planMsg.textContent === '', 'planning clears an old "set a start and a destination" message');
+    ok(scrolled === 1, 'tapping a recent trip scrolls back up to the planner');
+  }
+  { // map: the view fits both ends while routes load
+    const fits = [], items = [];
+    const g = { clearLayers() { items.length = 0; }, addTo() { return g; } };
+    const mk = (kind, ll) => ({ ll, addTo() { items.push(kind); return this; }, getBounds: () => ll });
+    const L = { map: () => { const m = { setView: () => m, fitBounds: b => fits.push(JSON.stringify(b)) }; return m; }, tileLayer: () => ({ addTo() {} }), layerGroup: () => g, circleMarker: ll => mk('marker', ll), polyline: ll => mk('line', ll) };
+    const a = boot({ search: Q, L, respond: u => (u.includes('routing') ? 'hold' : null) });
+    ok(!a.bootError && fits.join() === '[[51,-114],[51.1,-114.1]]' && items.join() === 'marker,marker', 'routes loading: map already fits start and destination (got ' + fits.join() + ')');
+  }
+  { // message lists: hidden in the page, so every message must open its list; errors are styled as errors
+    const a = boot();
+    a.el.fromResults.hidden = true;
+    a.el.locBtn.click();
+    ok(a.el.fromResults.hidden === false && /class="msg err" role="status"/.test(a.el.fromResults.innerHTML), 'location message opens the list, styled as an error and announced');
+  }
+  { // place search: counted, and the pick list takes the keyboard focus
+    const a = boot({ respond: u => (noms(u) ? { status: 200, body: [{ lat: '51', lon: '-114', name: 'One' }, { lat: '51.2', lon: '-114', name: 'Two' }] } : null) });
+    const focused = [], was = El.prototype.focus;
+    El.prototype.focus = function () { focused.push(this); };
+    try {
+      a.el.fromQ.value = 'Main'; a.el.fromQ.dispatch('keydown', { key: 'Enter' });
+      await flush();
+    } finally { El.prototype.focus = was; }
+    ok(focused.length === 1 && focused[0].dataset.i === '0', 'pick list: keyboard focus moves to the first match');
+    const ev = a.tracks.filter(t => t[0] === 'place_search');
+    ok(ev.length === 1 && JSON.stringify(ev[0][1]) === '{"results":2}', 'place_search tracked with the result count only');
+  }
 };

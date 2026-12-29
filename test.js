@@ -135,6 +135,7 @@ ok(pngSize('icons/apple-touch-icon.png').join('x') === '180x180', 'apple-touch-i
   ok(/<rect width="64" height="64" fill="#0b0b10"\/>/.test(read('favicon.svg').toString('utf8')), 'favicon.svg (a manifest icon): the field fills the square, no rounded corners');
 }
 const sw = read('sw.js').toString('utf8');
+const swVersion = (/var VERSION = '([^']+)'/.exec(sw) || [])[1]; // read, not hard-coded: the version is bumped with every shell change
 const shell = JSON.parse((/var SHELL = (\[[^\]]*\])/.exec(sw) || [])[1].replace(/'/g, '"'));
 shell.forEach(u => ok(u === '/' || fs.existsSync(path.join(__dirname, u)), 'service-worker shell file exists: ' + u));
 ok(/serviceWorker\.register\('\/sw\.js'\)/.test(appJs), 'app registers the service worker');
@@ -281,7 +282,7 @@ let swTest = Promise.resolve();
   const caches = {
     open: async () => ({ addAll: async l => l.forEach(u => cache.set(u, 'shell:' + u)), put: (r, res) => put.push(r.url) }),
     match: async (r) => cache.get(typeof r === 'string' ? r : new URL(r.url).pathname) || null,
-    keys: async () => ['openride-shell-v1', 'openride-shell-v2'], delete: async k => { put.push('deleted:' + k); }
+    keys: async () => ['openride-shell-v0', swVersion], delete: async k => { put.push('deleted:' + k); }
   };
   let online = true;
   const fakeFetch = async req => { if (!online) throw new Error('offline'); return { ok: true, url: req.url, clone() { return this; } }; };
@@ -292,7 +293,7 @@ let swTest = Promise.resolve();
     let w = null; handlers.install({ waitUntil: x => { w = x; } }); await w;
     ok(cache.has('/app.js') && cache.has('/'), 'sw install caches the app shell');
     handlers.activate({ waitUntil: x => { w = x; } }); await w;
-    ok(put.includes('deleted:openride-shell-v1') && !put.includes('deleted:openride-shell-v2'), 'sw activate deletes only old shell caches');
+    ok(put.includes('deleted:openride-shell-v0') && !put.includes('deleted:' + swVersion), 'sw activate deletes only old shell caches');
     ok(fire('https://nominatim.openstreetmap.org/search?q=x') === null && fire('https://routing.openstreetmap.de/routed-car/x') === null && fire('https://tile.openstreetmap.org/1/1/1.png') === null, 'sw: places, routes and tiles never answered from cache');
     ok(fire('https://openride.dawnstudio.app/app.js', 'POST') === null, 'sw ignores non-GET');
     const res = await fire('https://openride.dawnstudio.app/app.js');
@@ -342,7 +343,7 @@ let swTest3 = null;
   const vm = require('vm');
   const loadSw = o => {
     const handlers = {}, calls = [];
-    const caches = { open: async () => ({ addAll: async () => { if (o.addAllFails) throw new Error('404 in shell'); }, put: async () => {} }), match: async () => null, keys: async () => ['openride-shell-v1'], delete: async k => calls.push('delete ' + k) };
+    const caches = { open: async () => ({ addAll: async () => { if (o.addAllFails) throw new Error('404 in shell'); }, put: async () => {} }), match: async () => null, keys: async () => [swVersion], delete: async k => calls.push('delete ' + k) };
     const self = { location: { origin: 'https://openride.dawnstudio.app' }, addEventListener: (n, f) => { handlers[n] = f; }, skipWaiting: async () => { calls.push('skipWaiting'); }, clients: { claim: async () => { calls.push('claim'); } } };
     vm.runInContext(sw, vm.createContext({ self, caches, fetch: async () => { throw new Error('offline'); }, URL }));
     const run = n => { let w = null; handlers[n]({ waitUntil: x => { w = x; } }); return w; };
@@ -393,6 +394,14 @@ let swTest3 = null;
   ok(zero && zero.distance === 0 && zero.duration === 0, 'same start and destination is a 0 m route, not "No route"');
   const a = P.place(1, 1, 'a'), b = P.place(2, 2, 'b');
   ok(P.addRecent([{ to: a }], a, b).length === 1, 'recent trips: stored entry without a start dropped');
+}
+// --- coverage burn 2026-12-28 (g) ---
+{ // saved places that share one coordinate are different places: saving one must not delete the other
+  const home = P.place(51, -114, 'a'), sameLat = P.place(51, -113, 'b'), sameLon = P.place(50, -114, 'c');
+  const favs = P.addFavourite(P.addFavourite(P.addFavourite([], home), sameLat), sameLon);
+  ok(favs.map(f => f.name).join() === 'c,b,a', 'favourites on the same street (same lat or same lon) are all kept (got ' + favs.map(f => f.name).join() + ')');
+  const trips = P.addRecent(P.addRecent([], home, sameLat), home, sameLon);
+  ok(trips.length === 2, 'recent trips from one start to two destinations are both kept');
 }
 let swTest4 = null;
 { // service worker offline matching with real cache rules (query string counts unless ignoreSearch), and body copies
@@ -478,15 +487,17 @@ const analyticsTest = (async () => {
       : { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }, removeItem: k => { delete store[k]; } };
     const label = { dataset: {}, textContent: '' };
     const btn = { firstChild: label, listeners: [], addEventListener(t, f) { this.listeners.push(f); } };
+    const clock = { ms: 0 };
+    const Clock = class extends Date { constructor(...x) { if (x.length) super(...x); else super(Clock.now()); } static now() { return Date.now() + clock.ms; } };
     const ctx = {
       localStorage: ls,
       navigator: { doNotTrack: o.dnt || null, sendBeacon: (url, blob) => { sent.push({ url, body: JSON.parse(blob.parts.join('')) }); return o.beacon !== false; } },
       Blob: class { constructor(parts, opt) { this.parts = parts; this.type = opt && opt.type; } },
       fetch: (url, init) => { fetched.push({ url, init, body: JSON.parse(init.body) }); return Promise.resolve({}); },
-      crypto: { randomUUID: () => crypto.randomUUID() },
-      URL, Date, Math, JSON, Object, String, parseInt, Error, Promise,
+      crypto: o.noRandomUUID ? {} : { randomUUID: () => crypto.randomUUID() }, doNotTrack: o.winDnt,
+      URL, Date: Clock, Math, JSON, Object, String, parseInt, Error, Promise,
       setInterval: (f, ms) => { timers.push(f); return timers.length; }, clearInterval: id => { timers[id - 1] = null; },
-      innerWidth: 390,
+      innerWidth: o.width || 390,
       location: { pathname: '/', href: LIVE, origin: LIVE.slice(0, -1), host: 'openride.dawnstudio.app' },
       document: { documentElement: { lang: 'en' }, visibilityState: 'visible', getElementById: id => (id === 'optOut' ? btn : null),
         addEventListener: (t, f) => (docL[t] = docL[t] || []).push(f) },
@@ -497,7 +508,7 @@ const analyticsTest = (async () => {
     let bootError = null;
     try { vm.runInContext(src, ctx); } catch (e) { bootError = e; }
     const events = () => sent.concat(fetched).flatMap(s => s.body.batch);
-    return { ctx, store, sent, fetched, winL, docL, btn, label, timers, bootError, events,
+    return { ctx, clock, store, sent, fetched, winL, docL, btn, label, timers, bootError, events,
       names: () => events().map(e => e.event), fireWin: (t, ev) => (winL[t] || []).forEach(f => f(ev)),
       fireDoc: (t, ev) => (docL[t] || []).forEach(f => f(ev)) };
   }
@@ -619,6 +630,32 @@ const analyticsTest = (async () => {
     const dnt = load({ dnt: '1' });
     dnt.ctx.DA.flush();
     ok(dnt.events().length === 0 && !('dawn-anon-id' in dnt.store), 'Do-Not-Track: no events, no ID written');
+  }
+
+  { // coverage burn 2026-12-28 (g): buckets, versions, sessions, older browsers
+    const size = w => { const a = load({ width: w }); a.ctx.DA.flush(); return a.events()[0].properties.platform; };
+    ok([640, 641, 1024, 1025].map(size).join() === 'mobile,tablet,tablet,desktop', 'platform buckets: phone to 640, tablet to 1024, then desktop');
+    const len = s => { const a = load(); a.ctx.DA.flush(); a.clock.ms = s * 1000; a.fireWin('pagehide'); return a.events().find(e => e.event === 'session_end').properties.duration_bucket; };
+    ok([30, 120, 600, 3600].map(len).join() === '<60,60-300,300-900,>900', 'session length is sent as a coarse bucket only');
+    const a = load(); a.ctx.DA.flush();
+    const p = a.events()[0].properties;
+    ok(p.game_version === 'openride-v1-pwa' && p.lang === 'en' && /^[0-9a-f-]{36}$/.test(p.session_id), 'events carry app version, language and a session id');
+    ok(Number(a.store['dawn-last-visit']) > 0, 'the visit time is stored, so the next visit counts as a return');
+    a.ctx.DA.track('before_reset', {});
+    const oldId = a.store['dawn-anon-id'];
+    a.ctx.DA.resetId(); a.ctx.DA.track('after_reset', {}); a.ctx.DA.flush();
+    const by = n => a.events().find(e => e.event === n);
+    ok(by('before_reset').distinct_id === oldId && by('after_reset').distinct_id !== oldId && by('after_reset').properties.session_id !== p.session_id,
+      'resetId: queued events leave under the old ID; the new ID gets a new session (the two cannot be joined)');
+    const old = load({ noRandomUUID: true }), old2 = load({ noRandomUUID: true });
+    const v4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    ok(!old.bootError && v4.test(old.store['dawn-anon-id']) && old.store['dawn-anon-id'] !== old2.store['dawn-anon-id'], 'browser without crypto.randomUUID still gets a random v4 ID');
+    const dnt = load({ winDnt: '1' }); dnt.ctx.DA.flush();
+    ok(dnt.events().length === 0 && !('dawn-anon-id' in dnt.store), 'Do-Not-Track set on window (older browsers) is honoured too');
+    const e = load();
+    e.fireWin('error', { message: 'mail a@b.io id 12345 at https://x.io/p?token=abc ' + 'z'.repeat(400), filename: '', lineno: 1, colno: 1, error: null });
+    const m = e.events().find(x => x.event === 'error').properties.message;
+    ok(m.startsWith('mail [email] id # at https://x.io/p z') && m.length === 200, 'scrub: two-letter domains, 5-digit numbers, URL query gone but path kept, 200 characters at most (got ' + m.slice(0, 50) + ')');
   }
 
   { // hostile environments never break the page
