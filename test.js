@@ -300,7 +300,128 @@ let swTest = Promise.resolve();
     online = false;
     ok(await fire('https://openride.dawnstudio.app/app.js') === 'shell:/app.js', 'sw shell: served from cache when offline');
     ok(await fire('https://openride.dawnstudio.app/?from=51,-114') === 'shell:/', 'sw: offline deep link falls back to the shell');
+    // coverage burn 2026-12-14 (b): pinned Leaflet build is cache-first, other CDN paths untouched
+    const LJS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+    online = true; put.length = 0;
+    const first = await fire(LJS);
+    ok(first && first.url === LJS && put.includes(LJS), 'sw: pinned Leaflet fetched once and cached');
+    cache.set('/leaflet@1.9.4/dist/leaflet.js', 'cached-leaflet'); online = false;
+    ok(await fire(LJS) === 'cached-leaflet', 'sw: pinned Leaflet served from cache (offline map code)');
+    ok(fire('https://unpkg.com/leaflet@1.9.5/dist/leaflet.js') === null, 'sw: another Leaflet version is not cached');
   })().catch(e => ok(false, 'sw harness: ' + e.message));
+}
+
+// --- coverage burn 2026-12-14 (c): service worker never caches error pages -------
+let swTest2 = null;
+{
+  const vm = require('vm');
+  const handlers = {}, put = [];
+  const caches = { open: async () => ({ put: (r) => put.push(r.url), addAll: async () => {} }), match: async () => null, keys: async () => [] };
+  let next = null;
+  const fakeFetch = async req => Object.assign({ url: req.url, clone() { return this; } }, next);
+  const self = { location: { origin: 'https://openride.dawnstudio.app' }, addEventListener: (n, f) => { handlers[n] = f; }, skipWaiting: async () => {}, clients: { claim: async () => {} } };
+  vm.runInContext(read('sw.js').toString('utf8'), vm.createContext({ self, caches, fetch: fakeFetch, URL }));
+  const fire = url => { let p = null; handlers.fetch({ request: { url, method: 'GET' }, respondWith: x => { p = x; } }); return p; };
+  const tick = () => new Promise(r => setImmediate(r));
+  swTest2 = (async () => {
+    next = { ok: false, status: 404 };
+    const r404 = await fire('https://openride.dawnstudio.app/app.js'); await tick();
+    ok(r404.status === 404 && put.length === 0, 'sw shell: a 404/5xx answer is passed through but never cached over the good copy');
+    next = { ok: false, status: 0, type: 'opaque' };
+    await fire('https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'); await tick();
+    ok(put.includes('https://unpkg.com/leaflet@1.9.4/dist/leaflet.css'), 'sw: opaque (no-cors) Leaflet answer is cached');
+    put.length = 0; next = { ok: false, status: 500, type: 'cors' };
+    await fire('https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'); await tick();
+    ok(put.length === 0, 'sw: a failed Leaflet answer is not cached');
+  })().catch(e => ok(false, 'sw harness (c): ' + e.message));
+}
+
+// --- coverage burn 2026-12-21 (e): service worker lifecycle + offline misses; form buttons -------
+let swTest3 = null;
+{
+  const vm = require('vm');
+  const loadSw = o => {
+    const handlers = {}, calls = [];
+    const caches = { open: async () => ({ addAll: async () => { if (o.addAllFails) throw new Error('404 in shell'); }, put: async () => {} }), match: async () => null, keys: async () => ['openride-shell-v1'], delete: async k => calls.push('delete ' + k) };
+    const self = { location: { origin: 'https://openride.dawnstudio.app' }, addEventListener: (n, f) => { handlers[n] = f; }, skipWaiting: async () => { calls.push('skipWaiting'); }, clients: { claim: async () => { calls.push('claim'); } } };
+    vm.runInContext(sw, vm.createContext({ self, caches, fetch: async () => { throw new Error('offline'); }, URL }));
+    const run = n => { let w = null; handlers[n]({ waitUntil: x => { w = x; } }); return w; };
+    const fire = url => { let p = null; handlers.fetch({ request: { url, method: 'GET' }, respondWith: x => { p = x; } }); return p; };
+    return { calls, run, fire };
+  };
+  swTest3 = (async () => {
+    const good = loadSw({});
+    await good.run('install'); await good.run('activate');
+    ok(good.calls.join() === 'skipWaiting,claim', 'sw update takes over at once and keeps the current cache (got ' + good.calls.join() + ')');
+    const bad = loadSw({ addAllFails: true });
+    const err = await bad.run('install').then(() => null, e => e);
+    ok(!!err && !bad.calls.includes('skipWaiting'), 'sw install fails when a shell file is missing: the old worker stays in charge');
+    const miss = await good.fire('https://unpkg.com/leaflet@1.9.4/dist/leaflet.js').then(() => null, e => e);
+    ok(!!miss, 'sw: Leaflet neither cached nor reachable → load error (the page then says the map is off), never a fake answer');
+  })().catch(e => ok(false, 'sw harness (e): ' + e.message));
+}
+{ // a <button> without type inside a form submits it: only Plan may
+  const form = (/<form id="planForm"[\s\S]*?<\/form>/.exec(html) || [''])[0];
+  const btns = form.match(/<button\b[^>]*>/g) || [];
+  ok(btns.length >= 3 && btns.filter(b => !/type="button"/.test(b)).length === 1 && /type="submit"[^>]*id="planBtn"/.test(form), 'plan form: only the Plan button submits (locate and swap do not)');
+  const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+  ok(new Set(ids).size === ids.length, 'no duplicate element ids in the page');
+}
+
+// --- coverage burn 2026-12-21 (f): gaps found by mutating planner.js / sw.js and seeing which changes no test noticed ---
+{ // rideshare hand-off: every coordinate, exactly (a lost pickup sends the car to the wrong place)
+  const l = P.rideshareLinks(P.place(51.04, -114.06, 'A'), P.place(51.13, -114.01, 'B'));
+  const get = (u, k) => new URL(u).searchParams.get(k);
+  ok(get(l.uber, 'pickup[latitude]') === '51.04' && get(l.uber, 'pickup[longitude]') === '-114.06', 'Uber link: exact pickup lat/lon');
+  ok(get(l.uber, 'dropoff[latitude]') === '51.13' && get(l.uber, 'dropoff[longitude]') === '-114.01', 'Uber link: exact drop-off lat/lon');
+  ok(get(l.lyft, 'pickup[latitude]') === '51.04' && get(l.lyft, 'pickup[longitude]') === '-114.06', 'Lyft link: exact pickup lat/lon');
+  ok(get(l.lyft, 'destination[latitude]') === '51.13' && get(l.lyft, 'destination[longitude]') === '-114.01', 'Lyft link: exact destination lat/lon');
+}
+{ // planner values pinned as numbers, not against the code's own constants
+  ok(P.fareEstimate(0, 0).low === 7.5 && P.fareEstimate(0, 0).high === 11, 'minimum fare is CAD 7.50 (range to 11)');
+  const long = P.fareEstimate(100000, 6000);      // 2.75 + 2.5 + 81 + 30 = 116.25
+  ok(long.low === 104 && long.high === 157, 'fare 100 km / 100 min = CAD 104–157 (got ' + long.low + '–' + long.high + ')');
+  ok(P.fmtDistance(9449) === '9.4 km' && P.fmtDistance(499400) === '499 km', 'long distances use 1000 m per km');
+  const q = new URL(P.searchUrl('x', 'en')).searchParams;
+  ok(q.get('viewbox') === '-114.32,51.21,-113.86,50.84', 'default search box is Calgary, all four edges');
+  ok(q.get('limit') === '6' && q.get('addressdetails') === '0', 'place search asks for at most 6 results, no address breakdown');
+  ok(!P.validPlace({ lat: 90.5, lon: 0 }) && !P.validPlace({ lat: -90.5, lon: 0 }), 'latitude past the pole refused');
+  ok(P.stateFromQuery('?to=51,-114&tn=' + 'n'.repeat(200)).to.name.length === 120, 'query: destination label capped at 120');
+  ok(P.stateToQuery({ from: null, to: null, lang: 'en' }) === '', 'state without a mode never writes mode=undefined');
+  ok(P.stateToQuery({ from: null, to: { lat: 999, lon: 0, name: 'bad' }, mode: 'drive', lang: 'en' }) === '', 'state → query never writes an invalid destination');
+  const zero = P.parseRoute({ code: 'Ok', routes: [{ distance: 0, duration: 0, geometry: { coordinates: [] } }] });
+  ok(zero && zero.distance === 0 && zero.duration === 0, 'same start and destination is a 0 m route, not "No route"');
+  const a = P.place(1, 1, 'a'), b = P.place(2, 2, 'b');
+  ok(P.addRecent([{ to: a }], a, b).length === 1, 'recent trips: stored entry without a start dropped');
+}
+let swTest4 = null;
+{ // service worker offline matching with real cache rules (query string counts unless ignoreSearch), and body copies
+  const vm = require('vm');
+  const handlers = {}, puts = [], cached = { 'https://openride.dawnstudio.app/': 'home', 'https://openride.dawnstudio.app/index.html': 'index' };
+  let online = false;
+  const caches = {
+    open: async () => ({ put: async (r, res) => { puts.push(res); } }),
+    match: async (r, o) => {
+      const u = new URL(typeof r === 'string' ? r : r.url, 'https://openride.dawnstudio.app');
+      if (o && o.ignoreSearch) u.search = '';
+      return cached[u.href];
+    }
+  };
+  const self = { location: { origin: 'https://openride.dawnstudio.app' }, addEventListener: (n, f) => { handlers[n] = f; } };
+  const net = async () => { if (!online) throw new Error('offline'); return { ok: true, copy: false, clone: () => ({ ok: true, copy: true }) }; };
+  vm.runInContext(sw, vm.createContext({ self, caches, fetch: net, URL }));
+  const fire = url => { let p = null; handlers.fetch({ request: { url, method: 'GET' }, respondWith: x => { p = x; } }); return p; };
+  swTest4 = (async () => {
+    ok(await fire('https://openride.dawnstudio.app/index.html?from=51,-114&to=51.1,-114.1') === 'index', 'sw offline: a shared link matches its page whatever the query');
+    ok(await fire('https://openride.dawnstudio.app/not-cached') === 'home', 'sw offline: an unknown page opens the app, not a browser error');
+    online = true;
+    for (const u of ['https://openride.dawnstudio.app/app.js', 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js']) {
+      puts.length = 0;
+      const res = await fire(u);
+      await new Promise(r => setImmediate(r));
+      ok(res.copy === false && puts.length === 1 && puts[0] && puts[0].copy === true, 'sw caches a copy and hands the page the original (a body reads once): ' + u);
+    }
+  })().catch(e => ok(false, 'sw harness (f): ' + e.message));
 }
 
 // --- deployed == in GitHub ----------------------------------------------------
@@ -340,12 +461,185 @@ async function live() {
   }
 }
 
+// --- coverage burn 2026-12-14: Dawn Analytics behaviour (privacy guardrails) --------
+// The inlined analytics <script> (fleet module + OpenRide wrapper) runs in a vm sandbox with fake
+// storage/beacon/DOM. What it actually SENDS is checked, not just what the source text says.
+const analyticsTest = (async () => {
+  const vm = require('vm');
+  const src = (/<script>\s*(\/\* Dawn Game Analytics[\s\S]*?)<\/script>/.exec(html) || [])[1];
+  ok(!!src, 'analytics script found in index.html');
+  if (!src) return;
+  function load(o) {
+    o = o || {};
+    const store = Object.assign({}, o.store || {});
+    const sent = [], fetched = [], winL = {}, docL = {}, timers = [];
+    const ls = o.lsThrows
+      ? { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); }, removeItem() { throw new Error('denied'); } }
+      : { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }, removeItem: k => { delete store[k]; } };
+    const label = { dataset: {}, textContent: '' };
+    const btn = { firstChild: label, listeners: [], addEventListener(t, f) { this.listeners.push(f); } };
+    const ctx = {
+      localStorage: ls,
+      navigator: { doNotTrack: o.dnt || null, sendBeacon: (url, blob) => { sent.push({ url, body: JSON.parse(blob.parts.join('')) }); return o.beacon !== false; } },
+      Blob: class { constructor(parts, opt) { this.parts = parts; this.type = opt && opt.type; } },
+      fetch: (url, init) => { fetched.push({ url, init, body: JSON.parse(init.body) }); return Promise.resolve({}); },
+      crypto: { randomUUID: () => crypto.randomUUID() },
+      URL, Date, Math, JSON, Object, String, parseInt, Error, Promise,
+      setInterval: (f, ms) => { timers.push(f); return timers.length; }, clearInterval: id => { timers[id - 1] = null; },
+      innerWidth: 390,
+      location: { pathname: '/', href: LIVE, origin: LIVE.slice(0, -1), host: 'openride.dawnstudio.app' },
+      document: { documentElement: { lang: 'en' }, visibilityState: 'visible', getElementById: id => (id === 'optOut' ? btn : null),
+        addEventListener: (t, f) => (docL[t] = docL[t] || []).push(f) },
+      addEventListener: (t, f) => (winL[t] = winL[t] || []).push(f)
+    };
+    ctx.window = ctx;
+    vm.createContext(ctx);
+    let bootError = null;
+    try { vm.runInContext(src, ctx); } catch (e) { bootError = e; }
+    const events = () => sent.concat(fetched).flatMap(s => s.body.batch);
+    return { ctx, store, sent, fetched, winL, docL, btn, label, timers, bootError, events,
+      names: () => events().map(e => e.event), fireWin: (t, ev) => (winL[t] || []).forEach(f => f(ev)),
+      fireDoc: (t, ev) => (docL[t] || []).forEach(f => f(ev)) };
+  }
+
+  { // first visit: what goes out, and what it carries
+    const a = load();
+    ok(!a.bootError, 'analytics boots (' + (a.bootError && a.bootError.message) + ')');
+    ok(a.sent.length === 0, 'analytics batches events instead of a request per event');
+    a.ctx.DA.flush();
+    const ev = a.events();
+    ok(a.names().join() === 'session_start,pageview', 'first visit sends session_start then pageview (got ' + a.names().join() + ')');
+    ok(a.sent.every(s => s.url === 'https://us.i.posthog.com/batch/'), 'events go only to the PostHog batch endpoint');
+    ok(a.sent.every(s => /^phc_/.test(s.body.api_key)), 'batch carries the public phc_ client key');
+    ok(ev.every(e => e.properties.$ip === '0.0.0.0' && e.properties.$geoip_disable === true && e.properties.$process_person_profile === false),
+      'every event: $ip 0.0.0.0, geoip off, no person profile');
+    ok(ev.every(e => e.distinct_id === a.store['dawn-anon-id'] && /^[0-9a-f-]{36}$/.test(e.distinct_id)), 'distinct_id is the stored random UUID');
+    ok(ev.every(e => e.properties.game === 'openride' && e.properties.product_type === 'app' && e.properties.platform === 'mobile'), 'events tagged openride / app / mobile');
+    ok(ev[0].properties.is_returning === false && !ev.some(e => e.event === 'return_visit'), 'first visit is not a return visit');
+    ok(ev[1].properties.page === '/', 'pageview sends the path only');
+    ok(typeof a.timers[0] === 'function', 'a periodic flush timer runs');
+
+    a.ctx.DA.track('probe', { $ip: '1.2.3.4', $set: { email: 'x@y.z' }, $identify: 1, ok: 1 });
+    a.ctx.DA.flush();
+    const probe = a.events().find(e => e.event === 'probe').properties;
+    ok(probe.$ip === '0.0.0.0' && !('$set' in probe) && !('$identify' in probe) && probe.ok === 1, 'caller $-props are dropped ($ip, $set, $identify cannot be smuggled)');
+
+    for (let i = 0; i < 10; i++) a.ctx.DA.track('bulk', { i });
+    ok(a.names().filter(n => n === 'bulk').length === 10, 'queue of 10 flushes without waiting for the timer');
+
+    a.fireDoc('click', { target: { closest: () => ({ href: 'https://www.uber.com/global/en/r/?pickup=51.04,-114.06&secret=1' }) } });
+    a.fireDoc('click', { target: { closest: () => ({ href: '/?from=51.04,-114.06' }) } });
+    a.fireDoc('click', { target: { closest: () => null } });
+    a.ctx.DA.flush();
+    const out = a.events().filter(e => e.event === 'outbound');
+    ok(out.length === 1 && out[0].properties.dest === 'www.uber.com', 'outbound link sends the host only, once; same-site links and non-links send nothing');
+    ok(!JSON.stringify(a.events()).includes('51.04'), 'no coordinate ever leaves in an analytics event');
+
+    a.ctx.document.visibilityState = 'hidden';
+    a.ctx.DA.track('bg', {});
+    a.fireDoc('visibilitychange');
+    ok(a.names().includes('bg'), 'tab hidden flushes the queue');
+
+    a.fireWin('pagehide');
+    const end = a.events().filter(e => e.event === 'session_end');
+    ok(end.length === 1 && end[0].properties.duration_bucket === '<60', 'pagehide sends session_end with a duration bucket');
+    a.ctx.DA.track('after_end', {}); a.ctx.DA.flush();
+    ok(!a.names().includes('after_end'), 'nothing is sent after session_end');
+  }
+
+  { // client error capture: scrubbed, deduped, capped
+    const a = load();
+    a.ctx.DA.flush();
+    const before = a.sent.length;
+    a.fireWin('error', { message: 'Uncaught TypeError: bad "123 Main St" for jo.doe@mail.com id 9876543 at https://x.io/p?token=abc',
+      filename: LIVE + 'app.js?v=2&k=secret#frag', lineno: 42, colno: 7, error: null });
+    ok(a.sent.length === before + 1, 'an uncaught error is sent at once (page may be dying)');
+    const e1 = a.events().find(e => e.event === 'error').properties;
+    ok(e1.error_kind === 'error' && e1.source === '/app.js' && e1.line === 42 && e1.col === 7 && e1.page_path === '/', 'error event: kind, same-origin path, line, col, page path');
+    ok(!/Main St|jo\.doe|9876543|token|secret|frag|Uncaught/.test(JSON.stringify(e1)), 'error message scrubbed: quotes, e-mail, long numbers, URL query, "Uncaught" (got ' + e1.message + ')');
+    a.fireWin('error', { message: 'x', filename: 'https://cdn.example.com/lib.js?k=1', lineno: 1, colno: 1, error: null });
+    ok(a.events().filter(e => e.event === 'error')[1].properties.source === 'https://cdn.example.com/lib.js', 'cross-origin error source keeps origin + path, no query');
+    a.fireWin('error', { message: 'x', filename: 'https://cdn.example.com/lib.js?k=1', lineno: 1, colno: 1, error: null });
+    ok(a.events().filter(e => e.event === 'error').length === 2, 'the same error is sent once');
+    a.fireWin('error', { type: 'error' }); // resource load failure: not an ErrorEvent
+    a.fireWin('error', { message: '', error: null });
+    ok(a.events().filter(e => e.event === 'error').length === 2, 'bare Events (failed image/script load) are not reported as JS errors');
+    a.fireWin('unhandledrejection', { reason: new RangeError('bad "user text"') });
+    const rj = a.events().filter(e => e.event === 'error').pop().properties;
+    ok(rj.error_kind === 'rejection' && rj.message === 'RangeError: bad "..."' && rj.source === '' && rj.line === 0, 'unhandled rejection: kind, name + scrubbed message, no source');
+    a.fireWin('unhandledrejection', { reason: { toString() { throw new Error('nope'); } } });
+    ok(a.events().filter(e => e.event === 'error').pop().properties.message === 'non-error rejection', 'odd rejection reasons never throw out of the handler');
+    for (let i = 0; i < 6; i++) a.fireWin('error', { message: 'boom ' + i, filename: LIVE + 'app.js', lineno: i, colno: 0, error: null });
+    ok(a.events().filter(e => e.event === 'error').length === 5, 'at most 5 error events per page load');
+
+    // A V8 JSON.parse message quotes the input; a quoted string INSIDE that input splits the quote pairs.
+    let jmsg = ''; try { JSON.parse('["hunter2", x]'); } catch (x) { jmsg = 'SyntaxError: ' + x.message; }
+    const b = load();
+    b.fireWin('error', { message: 'Uncaught ' + jmsg, filename: LIVE + 'app.js', lineno: 1, colno: 1, error: null });
+    const leaked = (b.events().find(e => e.event === 'error') || { properties: {} }).properties.message || '';
+    known(!leaked.includes('hunter2'), 'analytics scrub() leaks user text from a JSON.parse error whose input holds a quoted string ("[\\"hunter2\\", x]" → ' + leaked + ') — fix belongs in the canonical dawn-analytics module');
+  }
+
+  { // returning visitor
+    const last = Date.now() - 3 * 86400000 - 1000;
+    const a = load({ store: { 'dawn-anon-id': '11111111-2222-4333-8444-555555555555', 'dawn-last-visit': String(last) } });
+    a.ctx.DA.flush();
+    const ev = a.events();
+    ok(ev.every(e => e.distinct_id === '11111111-2222-4333-8444-555555555555' && e.properties.is_returning === true), 'returning visitor keeps the stored ID, is_returning true');
+    const rv = ev.find(e => e.event === 'return_visit');
+    ok(rv && rv.properties.days_since_last === 3, 'return_visit carries whole days since last visit (got ' + (rv && rv.properties.days_since_last) + ')');
+    const newId = a.ctx.DA.resetId();
+    a.ctx.DA.track('after_reset', {}); a.ctx.DA.flush();
+    const ar = a.events().find(e => e.event === 'after_reset');
+    ok(newId && newId !== '11111111-2222-4333-8444-555555555555' && a.store['dawn-anon-id'] === newId && ar.distinct_id === newId && ar.properties.is_returning === false,
+      'resetId: fresh ID stored and used, counted as a new person');
+  }
+
+  { // footer opt-out button
+    const a = load();
+    ok(a.label.textContent === 'Analytics: on (anonymous) — turn off' && a.label.dataset.zh === '分析：開（匿名）— 關閉', 'opt-out label shows "on" at boot');
+    a.btn.listeners.forEach(f => f());
+    ok(a.names().includes('analytics_optout'), 'turning off sends one last analytics_optout');
+    ok(a.store['dawn-analytics-off'] === '1' && !('dawn-anon-id' in a.store), 'turning off stores the flag and forgets the anonymous ID');
+    ok(a.label.textContent === 'Analytics: off — turn on', 'label flips to "off — turn on"');
+    ok(a.timers[0] === null, 'turning off stops the flush timer');
+    const n = a.events().length;
+    a.ctx.DA.track('after_off', {}); a.ctx.DA.flush();
+    a.fireWin('error', { message: 'boom', filename: LIVE + 'app.js', lineno: 1, colno: 1, error: null });
+    a.fireDoc('click', { target: { closest: () => ({ href: 'https://www.lyft.com/' }) } });
+    ok(a.events().length === n, 'after opt-out nothing is sent: events, errors, outbound clicks');
+    a.btn.listeners.forEach(f => f());
+    ok(!('dawn-analytics-off' in a.store) && a.label.textContent === 'Analytics: on (anonymous) — turn off', 'turning back on clears the flag and the label');
+  }
+
+  { // collection never starts when the visitor said no
+    const off = load({ store: { 'dawn-analytics-off': '1' } });
+    off.ctx.DA.track('x', {}); off.ctx.DA.flush(); off.fireWin('pagehide');
+    ok(off.events().length === 0 && !('dawn-anon-id' in off.store) && !off.winL.error, 'stored opt-out: no events, no ID written, no error listener');
+    const dnt = load({ dnt: '1' });
+    dnt.ctx.DA.flush();
+    ok(dnt.events().length === 0 && !('dawn-anon-id' in dnt.store), 'Do-Not-Track: no events, no ID written');
+  }
+
+  { // hostile environments never break the page
+    const a = load({ lsThrows: true });
+    ok(!a.bootError, 'blocked localStorage (private mode) does not break boot (' + (a.bootError && a.bootError.message) + ')');
+    const b = load({ beacon: false });
+    b.ctx.DA.flush();
+    ok(b.fetched.length === 1 && b.fetched[0].init.keepalive === true && b.fetched[0].init.method === 'POST', 'refused beacon falls back to keepalive POST');
+  }
+})().catch(e => ok(false, 'analytics harness: ' + e.stack));
+
 // app.js behaviour against a fake DOM (coverage burn 2026-12-09) — see test-app.js
 const appTest = require('./test-app.js')(ok, known).catch(e => ok(false, 'app harness: ' + e.stack));
 
 (async () => {
   await swTest;
+  await swTest2;
+  await swTest3;
+  await swTest4;
   await appTest;
+  await analyticsTest;
   if (process.argv.includes('--live')) await live();
   console.log((failed ? 'FAILED' : 'ok') + ' — ' + passed + ' passed, ' + failed + ' failed' + (knownBugs ? ', ' + knownBugs + ' known bugs' : ''));
   process.exit(failed ? 1 : 0);
