@@ -11,3 +11,6 @@ README.en.md:59 says to bump `VERSION` when a shell file changes. Two index.html
 
 ## Done when
 - A test fails when a `SHELL` file changes without a bump (for example a stored hash of the shell), or the rule is removed from both READMEs and sw.js with the reason.
+
+## Closed 2026-12-29
+The `SHELL_AT` check in test.js fails when a shell file changes without a `VERSION` bump (coverage-2026-12-29).

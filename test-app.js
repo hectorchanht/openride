@@ -746,4 +746,35 @@ module.exports = async function (ok, known) {
     const ev = a.tracks.filter(t => t[0] === 'place_search');
     ok(ev.length === 1 && JSON.stringify(ev[0][1]) === '{"results":2}', 'place_search tracked with the result count only');
   }
+
+  // --- coverage gap pass 2026-12-29: seams found by deleting lines (.planning/audits/coverage-2026-12-29.md) ---
+  { // the fare is always labelled as an estimate: the page, README and STATUS all promise it
+    const a = boot({ search: Q });
+    await flush();
+    ok(a.el.fare.innerHTML.includes('Rideshare, estimated') && /class="note">Formula estimate, not a quote/.test(a.el.fare.innerHTML), 'fare card says "estimated" and "not a quote"');
+    a.el.langBtn.click();
+    ok(/class="note">公式估算，唔係報價/.test(a.el.fare.innerHTML), 'fare card says it is not a quote in 繁中 too');
+    const li = a.el.modes.innerHTML.split('<li ').slice(1);
+    ok(li.length === 3 && li.every(x => /<span class="mi"><svg viewBox="[^"]+" aria-hidden="true">/.test(x)) && new Set(li.map(x => /<svg[^]*?<\/svg>/.exec(x)[0])).size === 3, 'each mode has its own icon, hidden from screen readers');
+    ok(!/undefined|NaN|\bnull\b/.test(['modes', 'fare', 'recent', 'saved'].map(k => a.el[k].innerHTML).join()), 'no "undefined", "NaN" or "null" on screen');
+  }
+  { // an empty field is never sent to Nominatim
+    const a = boot({ respond: u => (noms(u) ? { status: 200, body: [] } : null) });
+    a.el.fromQ.value = '  '; a.el.fromQ.dispatch('keydown', { key: 'Enter' });
+    await flush();
+    ok(a.fetches.length === 0, 'Enter in an empty field searches nothing');
+    a.el.fromQ.value = 'Tower'; a.el.toQ.value = '';
+    a.el.planForm.dispatch('submit');
+    await flush();
+    ok(a.fetches.length === 0 && a.el.planMsg.textContent === 'Set a start and a destination first.' && !a.el.planBtn.disabled, 'Plan with one end empty asks for it and searches nothing');
+  }
+  { // a server that accepts the request and never answers (the harness runs every timer at once, so a timeout would have fired)
+    const a = boot({ search: Q, respond: u => (u.includes('routing') ? 'hold' : null) });
+    await flush();
+    known(!a.el.planBtn.disabled && !a.el.modes.innerHTML.includes('sk-line'), 'app.js routeMode(): no time limit on the route request, so a server that never answers leaves skeletons, a busy Plan button and no Retry until the browser itself gives up');
+    const b = boot({ respond: u => (noms(u) ? 'hold' : null) });
+    b.el.fromQ.value = 'Tower'; b.el.toQ.value = 'Zoo'; b.el.planForm.dispatch('submit');
+    await flush();
+    known(!b.el.planBtn.disabled && !b.el.fromResults.innerHTML.includes('class="sk"'), 'app.js search(): no time limit on the place search, so a server that never answers leaves the skeleton list and a busy Plan button until the browser itself gives up');
+  }
 };

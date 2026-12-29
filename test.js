@@ -8,7 +8,10 @@ const path = require('path');
 const crypto = require('crypto');
 
 const LIVE = 'https://openride.dawnstudio.app/';
-let failed = 0, passed = 0;
+let failed = 0, passed = 0, finished = false;
+// A test that waits on a promise nobody settles lets Node run out of work and leave with exit 0 and no summary line:
+// CI would read that as green and deploy. Leaving without the summary is a failure.
+process.on('exit', () => { if (!finished) { console.error('FAIL the suite stopped before its summary: a test is waiting on something that never settles'); process.exitCode = 1; } });
 function ok(cond, name) { if (cond) passed++; else { failed++; console.error('FAIL ' + name); } }
 const read = f => fs.readFileSync(path.join(__dirname, f));
 const html = read('index.html').toString('utf8');
@@ -433,6 +436,52 @@ let swTest4 = null;
   })().catch(e => ok(false, 'sw harness (f): ' + e.message));
 }
 
+// --- coverage gap pass 2026-12-29: seams a line could be deleted from without any test noticing (.planning/audits/coverage-2026-12-29.md) ---
+{ // deploy pipeline: job order and inputs (each line here could go missing and still look like a deploy)
+  const wf = read('.github/workflows/deploy.yml').toString('utf8');
+  const job = n => (new RegExp('^  ' + n + ':\\n((?:(?:    .*)?\\n)+)', 'm').exec(wf) || [, ''])[1];
+  ok(/^on:\n  push:\n  workflow_dispatch:\n  schedule:\n    - cron: '\d+ \d+ \* \* \*'\n/m.test(wf), 'deploy runs on every push, by hand, and once a day');
+  ok(/uses: actions\/checkout@/.test(job('test')) && /run: node test\.js\n/.test(job('test')), 'test job checks the repo out and runs the suite');
+  ok(/^    needs: test$/m.test(job('gate')), 'the gate waits for the tests: untested code never reaches the deploy');
+  ok(/^    needs: gate$/m.test(job('deploy')), 'the deploy waits for the gate');
+  const d = job('deploy'), at = x => d.indexOf(x);
+  ok(/CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/.test(d) && /CLOUDFLARE_ACCOUNT_ID: \$\{\{ secrets\.CLOUDFLARE_ACCOUNT_ID \}\}/.test(d) && /PAGES_PROJECT: \$\{\{ vars\.PAGES_PROJECT \|\| 'openride' \}\}/.test(d), 'deploy gets its token, account and project (from secrets, never written here)');
+  ok(/uses: actions\/download-artifact@v4\n        with:\n          name: deploy-set\n          path: \$\{\{ runner\.temp \}\}\/deploy-set\n/.test(d) && at('download-artifact') < at('pages deploy'), 'the gated set is downloaded to the folder that is deployed, before the deploy');
+  ok(/env\.CLOUDFLARE_API_TOKEN == ''\n        run: echo "::warning::/.test(d), 'missing deploy credentials are said out loud');
+  ok(/for i in \$\(seq 1 10\); do\n\s+if node test\.js --live; then exit 0; fi\n[^\n]*\n\s+sleep 30\n\s+done\n\s+echo "::error::[^\n]*\n\s+exit 1/.test(d), 'live check retries for 5 minutes, then fails the run');
+  ok(/^concurrency:\n  group: deploy-\$\{\{ github\.ref \}\}\n  cancel-in-progress: false/m.test(wf), 'two pushes never deploy at the same time, and a running deploy is not cut off');
+}
+{ // page head and labels
+  const vp = (/<meta name="viewport" content="([^"]*)"/.exec(html) || [])[1] || '';
+  ok(/width=device-width/.test(vp) && !/user-scalable=no|maximum-scale/.test(vp), 'phone layout on, pinch zoom not blocked (got "' + vp + '")');
+  ok(/^<!DOCTYPE html>\s*<html lang="en"><head><meta charset="utf-8">/.test(html), 'doctype, page language and UTF-8 come first (繁中 text depends on it)');
+  ok(/<title>OpenRide[^<]*<\/title>/.test(html) && /<meta name="description" content="[^"]{50,}"/.test(html) && /name="twitter:title" content="OpenRide/.test(html) && /name="twitter:description" content="[^"]{50,}"/.test(html), 'title, description and Twitter card text present');
+  ok(/rel="icon" type="image\/svg\+xml" href="\/favicon\.svg"/.test(html) && html.includes('name="theme-color" content="' + man.theme_color + '"'), 'favicon linked; theme colour is the manifest one');
+  ok(['fromQ', 'toQ'].every(id => html.includes('<label for="' + id + '">')), 'both place fields have a label');
+  ok(/<h1 data-en="[^"]+" data-zh="[^"]+">/.test(html) && (html.match(/<h1\b/g) || []).length === 1, 'one h1, in both languages');
+  ok(/id="planMsg" role="alert"/.test(html) && /id="out" hidden aria-live="polite"/.test(html), 'plan message and results are announced to screen readers');
+  const fixed = [...html.slice(0, html.indexOf('<script')).matchAll(/<[^>]*\saria-label="([^"]*)"[^>]*>/g)].filter(m => !/data-zh-aria/.test(m[0])).map(m => m[1]);
+  known(fixed.length === 0, 'index.html: aria-label stays English in 繁中 (no data-zh-aria): ' + fixed.join(', '));
+}
+{ // busy, loading and error states exist in the stylesheet (Dawn loading rule); the fake DOM cannot see CSS
+  ok(['sk', 'sk-line', 'msg', 'pick', 'modebtn', 'mi', 'mn', 'mv', 'dur', 'dist', 'fail', 'link', 'fare-h', 'note', 'outs', 'out', 'chip', 'trip', 'arrow', 'empty', 'mapoff', 'sel'].every(c => new RegExp('\\.' + c + '(?![\\w-])').test(css)), 'every class app.js draws with has a style');
+  ok(/\.spin\{display:none/.test(css) && /\.busy \.spin\{display:inline-block\}/.test(css) && /\.icon\.busy svg\{display:none\}/.test(css), 'a busy button shows its spinner in place of the icon, an idle one does not');
+  ok(/\.primary\.busy::after\{content:"";[^}]*animation:bar/.test(css), 'busy Plan button runs a bar along its bottom edge');
+  const [base, reduced] = css.split('@media(prefers-reduced-motion:reduce)');
+  const moving = [...base.matchAll(/([^{}]+)\{[^{}]*animation:(?!none)/g)].map(m => m[1].trim());
+  ok(moving.length === 3 && moving.every(c => new RegExp(c.replace(/[.:]/g, '\\$&') + '\\{[^}]*animation:none').test(reduced || '')), 'reduced motion stops every animation (' + moving.join(', ') + ')');
+  ok(moving.every(c => { const n = (new RegExp(c.replace(/[.:]/g, '\\$&') + '\\{[^}]*animation:([\\w-]+)').exec(base) || [])[1]; return base.includes('@keyframes ' + n + '{'); }), 'every animation used is defined');
+  ok(/input\[type=search\]\{[^}]*font-size:16px/.test(css), 'place fields are 16px, so iPhones do not zoom in on focus');
+}
+{ // README rule "when a shell file changes, bump VERSION in sw.js": missed twice before this check (drift F10)
+  const SHELL_AT = { version: 'openride-shell-v2', md5: '4263929e6d7df42818b1654765600497' };
+  const md5 = crypto.createHash('md5');
+  shell.filter(u => u !== '/').forEach(u => md5.update(u + '\0').update(read(u.slice(1))));
+  const now = md5.digest('hex');
+  ok(now === SHELL_AT.md5 ? swVersion === SHELL_AT.version : swVersion !== SHELL_AT.version, now === SHELL_AT.md5 ? 'sw.js VERSION is the recorded one' : 'a shell file changed: bump VERSION in sw.js');
+  ok(now === SHELL_AT.md5, 'shell files match the recorded version; after bumping VERSION record it in SHELL_AT: { version: \'' + swVersion + '\', md5: \'' + now + '\' }');
+}
+
 // --- deployed == in GitHub ----------------------------------------------------
 const LIVE_FILES = ['index.html', 'og.png', 'favicon.svg', 'app.js', 'planner.js', 'sw.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png'];
@@ -451,6 +500,20 @@ async function live() {
       ok(md5(body) === md5(read(f)), 'live ' + url + ' matches repo ' + f + ' (live ' + md5(body) + ', repo ' + md5(read(f)) + ')');
     } catch (e) { ok(false, 'live ' + url + ' reachable: ' + e.message); }
   }
+  { // The host answers an unknown path with the home page and 200 (todo drift-soft-404-2026-12-29).
+    const r = await fetch(LIVE + 'no-such-page-seam-test', { cache: 'no-store' }).catch(() => null);
+    if (r) known(r.status === 404, 'live: an unknown path answers ' + r.status + ' instead of 404');
+    else ok(false, 'live unknown path reachable');
+  }
+  // The map: the page refuses a Leaflet whose bytes do not match its SRI hash, so a changed file means no map at all.
+  for (const m of html.matchAll(/(https:\/\/unpkg\.com\/leaflet@[^"]+)" integrity="sha256-([^"]+)"/g)) {
+    try {
+      const r = await fetch(m[1]);
+      const sri = crypto.createHash('sha256').update(Buffer.from(await r.arrayBuffer())).digest('base64');
+      ok(r.ok && sri === m[2], 'live ' + m[1] + ' matches the page SRI hash (got ' + r.status + ' ' + sri + ')');
+      ok(r.headers.get('access-control-allow-origin') === '*', 'live ' + m[1] + ' allows browser CORS (SRI needs it)');
+    } catch (e) { ok(false, 'live ' + m[1] + ' reachable: ' + e.message); }
+  }
   // The free data the planner stands on must answer (no keys, CORS open to the page).
   const UA = { 'User-Agent': 'OpenRide-seam-test/1 (+' + LIVE + ')', Origin: LIVE.slice(0, -1) };
   try {
@@ -459,6 +522,10 @@ async function live() {
     ok(r.ok && places.length > 0 && Math.abs(places[0].lat - 51.044) < 0.05, 'live Nominatim finds Calgary Tower (' + places.length + ' results)');
     ok(r.headers.get('access-control-allow-origin') === '*', 'live Nominatim allows browser CORS');
   } catch (e) { ok(false, 'live Nominatim reachable: ' + e.message); }
+  try {
+    const r = await fetch('https://tile.openstreetmap.org/11/375/686.png', { headers: UA });
+    ok(r.ok && /^image\/png/.test(r.headers.get('content-type') || ''), 'live OpenStreetMap tile over Calgary is a PNG (got ' + r.status + ')');
+  } catch (e) { ok(false, 'live OpenStreetMap tiles reachable: ' + e.message); }
   const a = P.place(51.04473, -114.06312, 'Calgary Tower'), b = P.place(51.07839, -114.1356, 'University of Calgary');
   for (const m of P.MODES) {
     try {
@@ -480,7 +547,7 @@ const analyticsTest = (async () => {
   if (!src) return;
   function load(o) {
     o = o || {};
-    const store = Object.assign({}, o.store || {});
+    const store = Object.assign({}, o.store || {}), every = [];
     const sent = [], fetched = [], winL = {}, docL = {}, timers = [];
     const ls = o.lsThrows
       ? { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); }, removeItem() { throw new Error('denied'); } }
@@ -496,7 +563,7 @@ const analyticsTest = (async () => {
       fetch: (url, init) => { fetched.push({ url, init, body: JSON.parse(init.body) }); return Promise.resolve({}); },
       crypto: o.noRandomUUID ? {} : { randomUUID: () => crypto.randomUUID() }, doNotTrack: o.winDnt,
       URL, Date: Clock, Math, JSON, Object, String, parseInt, Error, Promise,
-      setInterval: (f, ms) => { timers.push(f); return timers.length; }, clearInterval: id => { timers[id - 1] = null; },
+      setInterval: (f, ms) => { timers.push(f); every.push(ms); return timers.length; }, clearInterval: id => { timers[id - 1] = null; },
       innerWidth: o.width || 390,
       location: { pathname: '/', href: LIVE, origin: LIVE.slice(0, -1), host: 'openride.dawnstudio.app' },
       document: { documentElement: { lang: 'en' }, visibilityState: 'visible', getElementById: id => (id === 'optOut' ? btn : null),
@@ -506,9 +573,9 @@ const analyticsTest = (async () => {
     ctx.window = ctx;
     vm.createContext(ctx);
     let bootError = null;
-    try { vm.runInContext(src, ctx); } catch (e) { bootError = e; }
+    try { vm.runInContext(o.edit ? o.edit(src) : src, ctx); } catch (e) { bootError = e; }
     const events = () => sent.concat(fetched).flatMap(s => s.body.batch);
-    return { ctx, clock, store, sent, fetched, winL, docL, btn, label, timers, bootError, events,
+    return { ctx, clock, store, sent, fetched, winL, docL, btn, label, timers, every, bootError, events,
       names: () => events().map(e => e.event), fireWin: (t, ev) => (winL[t] || []).forEach(f => f(ev)),
       fireDoc: (t, ev) => (docL[t] || []).forEach(f => f(ev)) };
   }
@@ -658,6 +725,42 @@ const analyticsTest = (async () => {
     ok(m.startsWith('mail [email] id # at https://x.io/p z') && m.length === 200, 'scrub: two-letter domains, 5-digit numbers, URL query gone but path kept, 200 characters at most (got ' + m.slice(0, 50) + ')');
   }
 
+  { // coverage gap pass 2026-12-29: ways of saying no, and events that must not appear
+    const tab = load(); tab.ctx.DA.flush();
+    const n = tab.events().length;
+    tab.store['dawn-analytics-off'] = '1';        // turned off in another tab of the same browser
+    tab.ctx.DA.track('after_other_tab', {}); tab.ctx.DA.flush();
+    delete tab.store['dawn-analytics-off'];
+    tab.ctx.DA.track('still_off', {}); tab.ctx.DA.flush(); tab.fireWin('pagehide');
+    ok(tab.events().length === n, 'opting out in one tab stops the other open tabs too, for the rest of their session');
+    const off = load(); off.ctx.DA.setOptOut(true);
+    ok(off.ctx.DA.resetId() === '' && !('dawn-anon-id' in off.store), 'resetId after opting out never writes a new ID');
+    const priv = load({ lsThrows: true }); priv.ctx.DA.setOptOut(true);
+    const m = priv.events().length;
+    priv.ctx.DA.track('after_off', {}); priv.ctx.DA.flush(); priv.fireWin('pagehide');
+    ok(priv.events().length === m, 'opting out holds for the page even when storage is blocked');
+    const dead = load({ lsThrows: true });
+    dead.btn.listeners.forEach(f => f());
+    dead.ctx.DA.track('after_tap', {}); dead.ctx.DA.flush();
+    known(!dead.names().includes('after_tap'), 'index.html opt-out button does nothing when storage is blocked: lbl() reads localStorage unguarded and throws before the click handler is attached, so events keep going out');
+    const inert = load({ edit: x => x.replace(/var PH_KEY = '[^']*'/, "var PH_KEY = ''") });
+    inert.ctx.DA.track('x', {}); inert.ctx.DA.flush();
+    ok(!inert.bootError && inert.events().length === 0 && !('dawn-anon-id' in inert.store), 'no project key → nothing collected, no ID written');
+    const twice = load(); twice.ctx.DA.init({ game: 'openride' }); twice.ctx.DA.flush();
+    ok(twice.names().filter(x => x === 'session_start').length === 1, 'a second init never counts a second session');
+    const noLast = load({ store: { 'dawn-anon-id': '11111111-2222-4333-8444-555555555555' } }); noLast.ctx.DA.flush();
+    ok(!noLast.names().includes('return_visit'), 'no stored last visit → no return_visit with a made-up number of days');
+    ok(twice.every[0] > 0 && twice.every[0] <= 5000, 'queued events wait 5 seconds at most');
+    ok(twice.events().every(e => Math.abs(Date.parse(e.timestamp) - Date.now()) < 60000), 'every event carries the time it happened');
+    const reset = load(); reset.clock.ms = 600000; reset.ctx.DA.resetId(); reset.clock.ms = 630000; reset.fireWin('pagehide');
+    ok(reset.events().find(e => e.event === 'session_end').properties.duration_bucket === '<60', 'resetId starts the session clock again');
+    const err = load(), errs = () => err.events().filter(e => e.event === 'error').map(e => e.properties);
+    err.fireWin('unhandledrejection', { reason: 'offline "12 Main St"' });
+    ok(errs()[0] && errs()[0].message === 'offline "..."' && errs()[0].col === 0, 'a rejection with a plain string keeps the string, scrubbed');
+    err.fireWin('error', { message: 'Script error.', error: new TypeError('x is null'), filename: '' });
+    ok(errs()[1] && errs()[1].message === 'TypeError: x is null' && errs()[1].line === 0 && errs()[1].col === 0, 'the error object wins over a vague message; an unknown line and column are 0');
+  }
+
   { // hostile environments never break the page
     const a = load({ lsThrows: true });
     ok(!a.bootError, 'blocked localStorage (private mode) does not break boot (' + (a.bootError && a.bootError.message) + ')');
@@ -678,6 +781,7 @@ const appTest = require('./test-app.js')(ok, known).catch(e => ok(false, 'app ha
   await appTest;
   await analyticsTest;
   if (process.argv.includes('--live')) await live();
+  finished = true;
   console.log((failed ? 'FAILED' : 'ok') + ' — ' + passed + ' passed, ' + failed + ' failed' + (knownBugs ? ', ' + knownBugs + ' known bugs' : ''));
   process.exit(failed ? 1 : 0);
 })();
