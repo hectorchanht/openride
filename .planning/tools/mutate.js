@@ -2,7 +2,7 @@
 'use strict';
 // Which code can break without a test noticing? Makes one small change at a time in a temp copy, runs `node test.js`
 // there and lists the changes that survived. The working tree is never edited.
-//   node .planning/tools/mutate.js                 every part (about 2 minutes)
+//   node .planning/tools/mutate.js                 every part (several minutes)
 //   node .planning/tools/mutate.js planner.js sw.js   only these parts
 // Parts: app.js planner.js sw.js analytics (script in index.html) page (rest of index.html, line deletions only)
 //        .github/workflows/deploy.yml (line deletions only)
@@ -46,7 +46,7 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'openride-mutate-'));
 process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
 const run = dir => new Promise(done => {
   let out = '';
-  const c = spawn(process.execPath, ['test.js'], { cwd: dir }), timer = setTimeout(() => c.kill('SIGKILL'), 15000);
+  const c = spawn(process.execPath, ['test.js'], { cwd: dir, env: { ...process.env, OPENRIDE_HANG_CHILD: 'skip' } }), timer = setTimeout(() => c.kill('SIGKILL'), 15000);
   c.stdout.on('data', d => { out += d; }); c.stderr.resume();
   c.on('close', code => { clearTimeout(timer); done(code + ' ' + ((/(\d+) known bugs/.exec(out) || [])[1] || 0)); });
 });
